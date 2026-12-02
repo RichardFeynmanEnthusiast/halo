@@ -30,7 +30,6 @@ from halo.data.pipeline.coordinated_map import (
     coordinated_filter,
     coordinated_map,
     is_scratch_map_scope,
-    pack_arrow_table,
     resolve_map_num_proc,
     run_scratch_arrow_shards,
 )
@@ -43,6 +42,7 @@ from halo.data.pipeline.text_rows import (
     text_render_kwargs,
     uses_int32_token_ids,
 )
+from halo.data.pipeline.text_window_worker import pack_arrow_table
 from halo.data.pipeline.vlm_rows import build_vlm_history
 from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.turn_markers import resolve_eos_token_ids, tokenize_response_template
@@ -266,11 +266,6 @@ def _process_text_window(window_table: pa.Table, state: tuple[dict[str, Any], st
     return table
 
 
-def _pack_tokenized_window(window_table: pa.Table, state: tuple[int, str]) -> pa.Table:
-    max_length, strategy = state
-    return pack_arrow_table(window_table, max_length, strategy)
-
-
 def _dataset_from_arrow_table(table: pa.Table, features: Features | None = None) -> Dataset:
     if features is None:
         features = Features({field.name: Sequence(Value(str(field.type.value_type))) for field in table.schema})
@@ -297,6 +292,7 @@ def _run_scratch_text_windows(
     kept_len = len(filtered_col)
     context = f"tokenization of '{split_name}' (rows over max_length={config.max_length})"
     truncate = pack_strategy is None and not config.pack_sequences
+    num_proc = resolve_map_num_proc(config.num_proc)
     if kept_len == 0:
         _check_non_empty_split(
             original_len, 0, config, split_name, stage="tokenization", cause=_TOKENIZE_DROP_CAUSE, context=context
@@ -313,31 +309,57 @@ def _run_scratch_text_windows(
         if pack_strategy is not None:
             empty_table = pack_arrow_table(empty_table, config.max_length, pack_strategy)
         run_scratch_arrow_shards(
-            operation_name, empty_table, [], _pack_tokenized_window, resolve_map_num_proc(config.num_proc)
+            operation_name,
+            empty_table,
+            [],
+            num_proc=num_proc,
+            standalone_spec={"mode": "pack_only", "max_length": config.max_length, "pack_strategy": "bfd"},
         )
         return empty_table
 
     use_fast, backend_json, encode_special_tokens = resolve_fast_backend(tokenizer)
-    encode_kwargs = {
-        "backend_json": backend_json,
-        "encode_special_tokens": encode_special_tokens,
-        "tokenizer": None if use_fast else tokenizer,
-        "max_length": config.max_length,
-        "eos_id": tokenizer.eos_token_id,
-        "append_eos": config.append_eos,
-        "truncate": truncate,
-        "include_attention_mask": include_attention_mask,
-        "use_int32": use_int32,
-        "texts_pre_filtered": True,
-    }
-    tables = run_scratch_arrow_shards(
-        operation_name,
-        pa.table({"text": filtered_col}),
-        _text_window_ranges(kept_len),
-        _process_text_window,
-        resolve_map_num_proc(config.num_proc),
-        worker_state=(encode_kwargs, pack_strategy),
-    )
+    source_table = pa.table({"text": filtered_col})
+    windows = _text_window_ranges(kept_len)
+    if use_fast and backend_json is not None:
+        tables = run_scratch_arrow_shards(
+            operation_name,
+            source_table,
+            windows,
+            num_proc=num_proc,
+            standalone_spec={
+                "mode": "tokenize_text",
+                "backend_json": backend_json,
+                "encode_special_tokens": encode_special_tokens,
+                "max_length": config.max_length,
+                "eos_id": tokenizer.eos_token_id,
+                "append_eos": config.append_eos,
+                "truncate": truncate,
+                "include_attention_mask": include_attention_mask,
+                "use_int32": use_int32,
+                "pack_strategy": pack_strategy,
+            },
+        )
+    else:
+        encode_kwargs = {
+            "backend_json": None,
+            "encode_special_tokens": encode_special_tokens,
+            "tokenizer": tokenizer,
+            "max_length": config.max_length,
+            "eos_id": tokenizer.eos_token_id,
+            "append_eos": config.append_eos,
+            "truncate": truncate,
+            "include_attention_mask": include_attention_mask,
+            "use_int32": use_int32,
+            "texts_pre_filtered": True,
+        }
+        tables = run_scratch_arrow_shards(
+            operation_name,
+            source_table,
+            windows,
+            _process_text_window,
+            num_proc=num_proc,
+            worker_state=(encode_kwargs, pack_strategy),
+        )
     combined = pa.concat_tables(tables)
     reported_kept = kept_len if pack_strategy is not None else combined.num_rows
     _check_non_empty_split(
@@ -504,9 +526,12 @@ def bake_packed_text_split(
             op_name,
             tokenized_table,
             _text_window_ranges(tokenized_table.num_rows),
-            _pack_tokenized_window,
-            resolve_map_num_proc(config.num_proc),
-            worker_state=(config.max_length, config.packing_strategy),
+            num_proc=resolve_map_num_proc(config.num_proc),
+            standalone_spec={
+                "mode": "pack_only",
+                "max_length": config.max_length,
+                "pack_strategy": config.packing_strategy,
+            },
         )
         packed_table = pa.concat_tables(packed_tables)
 

@@ -2,6 +2,10 @@
 """Bit-exact parity for fast batched text tokenization and in-memory packing across strategies, worker counts, empty
 documents across the 1000-row pack boundary, ``append_eos`` settings and error paths."""
 
+import json
+import subprocess
+import sys
+from pathlib import Path
 from typing import get_args
 
 import numpy as np
@@ -12,9 +16,11 @@ from datasets import Dataset
 from datasets.table import InMemoryTable, MemoryMappedTable
 from trl.data_utils import pack_dataset
 
-from halo.data.pipeline.coordinated_map import _pack_wrapped_with_document_lengths, scratch_dataset_maps
+from halo.data.pipeline import text_window_worker
+from halo.data.pipeline.coordinated_map import scratch_dataset_maps
 from halo.data.pipeline.rejected_rows import build_rejection_row
 from halo.data.pipeline.text_rows import encode_text_batch_table, resolve_fast_backend
+from halo.data.pipeline.text_window_worker import pack_wrapped_with_document_lengths
 from halo.data.preprocessed.metadata import PreprocessingConfig, _PackingStrategy
 from halo.data.preprocessed.preparation import preprocess_dataset
 from halo.data.preprocessed.prepare_dataset_tool import PrepareDatasetArguments, load_input_dataset
@@ -89,7 +95,7 @@ def _reference_packed(docs: list[str], tokenizer, *, strategy: str, append_eos: 
     if strategy == "wrapped":
         # Match coordinated_pack's per-1000-row batch wrapping with seq_lengths.
         batches = [
-            _pack_wrapped_with_document_lengths(tokenized.with_format("arrow")[start : start + 1000], _MAX_LENGTH)
+            pack_wrapped_with_document_lengths(tokenized.with_format("arrow")[start : start + 1000], _MAX_LENGTH)
             for start in range(0, len(tokenized), 1000)
         ]
         packed = Dataset(pa.concat_tables(batches))
@@ -308,6 +314,45 @@ def test_load_input_dataset_scopes_in_memory_parquet_to_non_vlm_text(tmp_path, m
     assert isinstance(text_ds["train"].data, InMemoryTable)
     assert isinstance(chat_ds["train"].data, MemoryMappedTable)
     assert isinstance(vlm_ds["train"].data, MemoryMappedTable)
+
+
+def test_standalone_workers_do_not_import_halo_or_torch(tmp_path, tokenizer):
+    """Standalone ``posix_spawn`` text workers never import ``halo``, ``torch``, ``transformers``, or ``trl``."""
+    supported, backend_json, split_special = resolve_fast_backend(tokenizer)
+    assert supported and backend_json is not None
+    in_ipc = tmp_path / "in.arrow"
+    spec_file = tmp_path / "spec.json"
+    source_table = pa.table({"text": ["w0 w1 w2", "w3 w4"]})
+    with pa.OSFile(str(in_ipc), "wb") as sink, pa.ipc.new_file(sink, source_table.schema) as writer:
+        writer.write_table(source_table)
+
+    spec_file.write_text(
+        json.dumps(
+            {
+                "mode": "tokenize_text",
+                "backend_json": backend_json,
+                "encode_special_tokens": split_special,
+                "max_length": 16,
+                "eos_id": tokenizer.eos_token_id,
+                "append_eos": True,
+                "truncate": False,
+                "include_attention_mask": False,
+                "use_int32": True,
+                "pack_strategy": "bfd",
+            }
+        )
+    )
+    worker_file = str(Path(text_window_worker.__file__).resolve())
+    proc = subprocess.run(
+        [sys.executable, worker_file, str(in_ipc), str(spec_file), str(tmp_path)],
+        input="0 0 2\n",
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
+    lines = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+    assert lines == ["READY", "DONE 0"]
 
 
 if __name__ == "__main__":

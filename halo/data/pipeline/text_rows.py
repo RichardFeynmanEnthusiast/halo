@@ -2,13 +2,10 @@
 
 import contextlib
 import functools
-import itertools
-import os
 import weakref
 from collections.abc import Callable
 from typing import Any
 
-import numpy as np
 import pyarrow as pa
 from tokenizers import Tokenizer
 from transformers import PreTrainedTokenizer, PreTrainedTokenizerBase
@@ -26,6 +23,12 @@ from halo.data.conversation import (
     resolve_json_value,
 )
 from halo.data.pipeline.rejected_rows import build_rejection_row
+from halo.data.pipeline.text_window_worker import (
+    INT32_MAX,
+    build_token_table,
+    encode_fast_text_table,
+    finish_encoded_rows,
+)
 from halo.model_loading.tokenizer_backend import GigatokenTokenizerProxy, resolve_tokenizer_probe_texts
 from halo.models.introspection.context_window import is_bounded_length
 
@@ -36,9 +39,7 @@ _TEXT_RENDER_KNOBS = (
     "interleaved_thinking",
     *TEMPLATE_COLUMN_KNOBS,
 )
-_INT32_MAX = (1 << 31) - 1
 
-_worker_fast_tokenizers: dict[tuple[str, bool], Tokenizer] = {}
 _fast_backend_cache: weakref.WeakKeyDictionary[Any, tuple[tuple[int | None, bool], tuple[bool, str | None, bool]]] = (
     weakref.WeakKeyDictionary()
 )
@@ -169,10 +170,10 @@ def build_chat_row_processor(
 def uses_int32_token_ids(tokenizer: Any) -> bool:
     """Whether ``tokenizer`` token IDs fit in signed 32-bit Arrow integers."""
     vocab_size = getattr(tokenizer, "vocab_size", None)
-    if isinstance(vocab_size, int) and vocab_size > _INT32_MAX:
+    if isinstance(vocab_size, int) and vocab_size > INT32_MAX:
         return False
     with contextlib.suppress(TypeError):
-        if len(tokenizer) > _INT32_MAX:
+        if len(tokenizer) > INT32_MAX:
             return False
     return True
 
@@ -216,60 +217,7 @@ def resolve_fast_backend(tokenizer: Any) -> tuple[bool, str | None, bool]:
     return entry
 
 
-def _resolve_worker_fast_tokenizer(backend_json: str, *, encode_special_tokens: bool = False) -> Tokenizer:
-    """Worker-local Rust tokenizer with Rayon pinned to one thread to avoid pool oversubscription."""
-    os.environ.setdefault("RAYON_NUM_THREADS", "1")
-    key = (backend_json, encode_special_tokens)
-    tok = _worker_fast_tokenizers.get(key)
-    if tok is None:
-        if len(_worker_fast_tokenizers) >= 4:
-            _worker_fast_tokenizers.clear()
-        tok = Tokenizer.from_str(backend_json)
-        tok.no_truncation()
-        tok.no_padding()
-        tok.encode_special_tokens = encode_special_tokens
-        _worker_fast_tokenizers[key] = tok
-    return tok
-
-
-def _build_token_table(rows: list[list[int]], use_int32: bool, include_attention_mask: bool) -> pa.Table:
-    value_type = pa.int32() if use_int32 else pa.int64()
-    np_dtype = np.int32 if use_int32 else np.int64
-    lengths = np.fromiter((len(r) for r in rows), dtype=np.int64, count=len(rows))
-    total = int(lengths.sum())
-    if total <= _INT32_MAX:
-        list_type = pa.list_(value_type)
-        offsets = np.empty(len(rows) + 1, dtype=np.int32)
-        offsets[0] = 0
-        np.cumsum(lengths, out=offsets[1:])
-        flat = np.fromiter(itertools.chain.from_iterable(rows), dtype=np_dtype, count=total)
-        offsets_arr = pa.array(offsets, type=pa.int32())
-        ids_array = pa.ListArray.from_arrays(offsets_arr, pa.array(flat, type=value_type), type=list_type)
-        if not include_attention_mask:
-            return pa.Table.from_arrays([ids_array], names=["input_ids"])
-        ones = pa.array(np.ones(total, dtype=np_dtype), type=value_type)
-        mask_array = pa.ListArray.from_arrays(offsets_arr, ones, type=list_type)
-        return pa.Table.from_arrays([ids_array, mask_array], names=["input_ids", "attention_mask"])
-
-    large_list_type = pa.large_list(value_type)
-    ids_array = pa.array(rows, type=large_list_type)
-    if not include_attention_mask:
-        return pa.Table.from_arrays([ids_array], names=["input_ids"])
-    ones = pa.array(np.ones(len(ids_array.values), dtype=np_dtype), type=value_type)
-    mask_array = pa.LargeListArray.from_arrays(ids_array.offsets, ones, type=large_list_type)
-    return pa.Table.from_arrays([ids_array, mask_array], names=["input_ids", "attention_mask"])
-
-
-def _encode_valid_texts(
-    valid_texts: list[str],
-    *,
-    backend_json: str | None = None,
-    encode_special_tokens: bool = False,
-    tokenizer: Any = None,
-) -> list[list[int]]:
-    if backend_json is not None:
-        worker_tok = _resolve_worker_fast_tokenizer(backend_json, encode_special_tokens=encode_special_tokens)
-        return [enc.ids for enc in worker_tok.encode_batch_fast(valid_texts, add_special_tokens=False)]
+def _encode_fallback_texts(valid_texts: list[str], tokenizer: Any) -> list[list[int]]:
     if isinstance(tokenizer, PreTrainedTokenizerBase) and type(tokenizer) is not GigatokenTokenizerProxy:
         return tokenizer(valid_texts, add_special_tokens=False, truncation=False)["input_ids"]
     return [list(tokenizer(text, add_special_tokens=False, truncation=False)["input_ids"]) for text in valid_texts]
@@ -292,23 +240,28 @@ def encode_text_batch_table(
     """Batch-encode raw texts into a typed Arrow table, dropping empty or rejected rows inline."""
     valid_texts = texts if texts_pre_filtered else [t for t in texts if isinstance(t, str) and t]
     if not valid_texts:
-        return _build_token_table([], use_int32, include_attention_mask)
-
-    encoded = _encode_valid_texts(
-        valid_texts, backend_json=backend_json, encode_special_tokens=encode_special_tokens, tokenizer=tokenizer
+        return build_token_table([], use_int32, include_attention_mask)
+    if backend_json is not None:
+        return encode_fast_text_table(
+            valid_texts,
+            backend_json=backend_json,
+            encode_special_tokens=encode_special_tokens,
+            max_length=max_length,
+            eos_id=eos_id,
+            append_eos=append_eos,
+            truncate=truncate,
+            include_attention_mask=include_attention_mask,
+            use_int32=use_int32,
+        )
+    return finish_encoded_rows(
+        _encode_fallback_texts(valid_texts, tokenizer),
+        max_length=max_length,
+        eos_id=eos_id,
+        append_eos=append_eos,
+        truncate=truncate,
+        include_attention_mask=include_attention_mask,
+        use_int32=use_int32,
     )
-    add_eos = append_eos and eos_id is not None
-    cap = max_length - 1 if add_eos else max_length
-    rows: list[list[int]] = []
-    for ids in encoded:
-        if truncate and len(ids) > cap:
-            ids = ids[:cap]
-        if add_eos:
-            ids.append(eos_id)
-        elif not ids:
-            continue
-        rows.append(ids)
-    return _build_token_table(rows, use_int32, include_attention_mask)
 
 
 def build_text_batch_processor(
@@ -379,6 +332,6 @@ def build_chat_batch_processor(
             ids = tokenize_row(row)["input_ids"]
             if ids and len(ids) <= max_length:
                 rows.append(ids)
-        return _build_token_table(rows, use_int32, include_attention_mask)
+        return build_token_table(rows, use_int32, include_attention_mask)
 
     return process_batch

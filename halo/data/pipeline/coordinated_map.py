@@ -4,26 +4,30 @@ deterministic cache file and the others load it back. Set ``HF_DATASETS_CACHE`` 
 import contextlib
 import functools
 import inspect
+import json
 import logging
 import os
+import selectors
 import shutil
+import subprocess
 import sys
 import tempfile
 import types
 import uuid
+from collections import deque
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 import datasets
 import multiprocess
-import numpy as np
 import pyarrow as pa
-import pyarrow.compute as pc
 from datasets import Dataset, DatasetDict, load_from_disk
 from datasets import fingerprint as hf_fingerprint
 from multiprocess.reduction import ForkingPickler
-from trl.data_utils import _pack_bfd, _pack_wrapped
+from trl.data_utils import _pack_bfd
 
+from halo.data.pipeline import text_window_worker
 from halo.data.pipeline.map_cache_key import (
     map_cache_file_name,
     packed_cache_file_name,
@@ -31,6 +35,7 @@ from halo.data.pipeline.map_cache_key import (
     transform_cache_name,
 )
 from halo.data.pipeline.rejected_rows import dataset_total_size, is_valid_example, report_rejected_rows
+from halo.data.pipeline.text_window_worker import pack_wrapped_with_document_lengths
 from halo.data.sources.dataset_cache import publish_cached_download
 from halo.env import env_int
 from halo.hardware import available_cpu_count
@@ -53,27 +58,10 @@ _ipc_worker_table: pa.Table | None = None
 _ipc_worker_fn: Callable[[pa.Table, Any], pa.Table] | None = None
 _ipc_worker_state: Any = None
 
-
-def _pack_wrapped_with_document_lengths(examples: pa.Table, seq_length: int) -> pa.Table:
-    """TRL's wrapped pack plus the ``seq_lengths`` its chunks lack: each row's pieces of the source documents, cut at
-    document ends and at the chunk edge, summing to the row length."""
-    packed = _pack_wrapped(examples, seq_length)
-    document_ends = np.cumsum(pc.list_value_length(examples["input_ids"]).to_numpy(zero_copy_only=False))
-    total = int(document_ends[-1]) if len(document_ends) else 0
-    chunk_starts = np.arange(0, total, seq_length)
-    # Unique drops the empty documents' repeated ends.
-    cuts = np.unique(np.concatenate(([0], document_ends, chunk_starts, [total])))
-    pieces = np.diff(cuts).astype(np.int32)
-    row_of_piece = cuts[:-1] // seq_length
-    offsets = np.concatenate(([0], np.cumsum(np.bincount(row_of_piece, minlength=len(chunk_starts))))).astype(np.int32)
-    lengths = pa.ListArray.from_arrays(offsets, pa.array(pieces, type=pa.int32()))
-    return packed.append_column("seq_lengths", lengths)
-
-
 _TRL_PACKERS = {
     "bfd": functools.partial(_pack_bfd, on_seq_length_overflow="truncate"),
     "bfd_split": functools.partial(_pack_bfd, on_seq_length_overflow="split"),
-    "wrapped": _pack_wrapped_with_document_lengths,
+    "wrapped": pack_wrapped_with_document_lengths,
 }
 
 
@@ -437,16 +425,6 @@ def is_scratch_map_scope() -> bool:
     return _scratch_cache_dir is not None and not is_multi_rank_run()
 
 
-def pack_arrow_table(table: pa.Table, seq_length: int, strategy: str = "bfd") -> pa.Table:
-    """Pack an Arrow batch matching TRL's ``pack_dataset`` per-batch output."""
-    if strategy not in _TRL_PACKERS:
-        raise ValueError(f"Invalid packing strategy {strategy!r}: TRL packs with one of {sorted(_TRL_PACKERS)}.")
-    if table.num_rows == 0:
-        empty = pa.array([], type=pa.list_(pa.int32()))
-        return pa.table({"input_ids": empty, "seq_lengths": empty})
-    return _TRL_PACKERS[strategy](table, seq_length)
-
-
 def _resolve_scratch_ipc_dir(estimated_bytes: int) -> str:
     if os.path.isdir(_SHM_DIR) and os.access(_SHM_DIR, os.W_OK | os.X_OK):
         with contextlib.suppress(OSError):
@@ -472,16 +450,131 @@ def _run_scratch_ipc_window(window: tuple[int, int, int]) -> tuple[int, pa.Table
     return window_idx, _ipc_worker_fn(_ipc_worker_table.slice(start, length), _ipc_worker_state)
 
 
+def _prepend_pythonpath(entries: list[str], prev_py_path: str) -> str:
+    seen: set[str] = set()
+    ordered: list[str] = []
+    for raw in [*entries, *(prev_py_path.split(os.pathsep) if prev_py_path else [])]:
+        if not raw:
+            continue
+        norm = os.path.abspath(raw)
+        if norm not in seen:
+            seen.add(norm)
+            ordered.append(norm)
+    return os.pathsep.join(ordered)
+
+
+def _run_standalone_subprocess_pool(
+    source_table: pa.Table,
+    windows: list[tuple[int, int]],
+    workers: int,
+    standalone_spec: dict[str, Any],
+) -> list[pa.Table]:
+    """Dispatch Arrow windows dynamically across ``posix_spawn`` worker processes that never import ``halo``."""
+    ipc_dir = Path(tempfile.mkdtemp(prefix="halo-ipc-", dir=_resolve_scratch_ipc_dir(source_table.nbytes)))
+    procs: list[subprocess.Popen[str]] = []
+    try:
+        in_ipc_path = ipc_dir / "input.arrow"
+        spec_path = ipc_dir / "spec.json"
+        with pa.OSFile(str(in_ipc_path), "wb") as sink, pa.ipc.new_file(sink, source_table.schema) as writer:
+            writer.write_table(source_table)
+        spec_path.write_text(json.dumps(standalone_spec), encoding="utf-8")
+
+        worker_file = str(Path(text_window_worker.__file__).resolve())
+        worker_env = {
+            **os.environ,
+            "PYTHONDONTWRITEBYTECODE": "1",
+            "OMP_NUM_THREADS": "1",
+            "OPENBLAS_NUM_THREADS": "1",
+            "MKL_NUM_THREADS": "1",
+            "ARROW_NUM_THREADS": "1",
+            "RAYON_NUM_THREADS": "1",
+            "TOKENIZERS_PARALLELISM": "false",
+        }
+        pending: deque[tuple[int, tuple[int, int]]] = deque(enumerate(windows))
+        in_flight: dict[int, int | None] = {}
+        with selectors.DefaultSelector() as sel:
+            for _ in range(workers):
+                proc = subprocess.Popen(
+                    [sys.executable, worker_file, str(in_ipc_path), str(spec_path), str(ipc_dir)],
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    bufsize=1,
+                    env=worker_env,
+                )
+                procs.append(proc)
+                in_flight[proc.pid] = None
+                assert proc.stdout is not None
+                sel.register(proc.stdout, selectors.EVENT_READ, proc)
+
+            while sel.get_map():
+                for key, _ in sel.select():
+                    proc = key.data
+                    assert proc.stdout is not None and proc.stdin is not None and proc.stderr is not None
+                    line = proc.stdout.readline()
+                    if not line:
+                        rc = proc.wait()
+                        err = proc.stderr.read()
+                        raise RuntimeError(
+                            f"Standalone text worker (pid={proc.pid}) exited unexpectedly (rc={rc}):\n{err}"
+                        )
+                    parts = line.strip().split()
+                    tag = parts[0] if parts else ""
+                    if tag == "READY" and in_flight.get(proc.pid) is None:
+                        if len(parts) > 1 and parts[1]:
+                            raise RuntimeError(f"Standalone worker unexpectedly imported heavy modules: {parts[1]}")
+                    elif tag == "DONE" and len(parts) == 2 and int(parts[1]) == in_flight.get(proc.pid):
+                        pass
+                    else:
+                        raise RuntimeError(f"Unexpected standalone worker message {line!r}")
+
+                    if pending:
+                        next_idx, (start, length) = pending.popleft()
+                        in_flight[proc.pid] = next_idx
+                        proc.stdin.write(f"{next_idx} {start} {length}\n")
+                        proc.stdin.flush()
+                    else:
+                        in_flight.pop(proc.pid, None)
+                        sel.unregister(proc.stdout)
+                        proc.stdin.close()
+
+        for proc in procs:
+            rc = proc.wait()
+            if rc != 0:
+                err = proc.stderr.read() if proc.stderr is not None else ""
+                raise RuntimeError(f"Standalone text worker exited with code {rc}:\n{err}")
+
+        tables: list[pa.Table] = []
+        for idx in range(len(windows)):
+            with pa.OSFile(str(ipc_dir / f"out-{idx}.arrow"), "rb") as source:
+                tables.append(pa.ipc.open_file(source).read_all())
+        return tables
+    finally:
+        for proc in procs:
+            if proc.poll() is None:
+                with contextlib.suppress(OSError):
+                    proc.kill()
+                with contextlib.suppress(OSError):
+                    proc.wait()
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                if stream is not None:
+                    with contextlib.suppress(OSError):
+                        stream.close()
+        shutil.rmtree(ipc_dir, ignore_errors=True)
+
+
 def run_scratch_arrow_shards(
     operation_name: str,
     source_table: pa.Table,
     windows: list[tuple[int, int]],
-    worker_fn: Callable[[pa.Table, Any], pa.Table],
-    num_proc: int,
+    worker_fn: Callable[[pa.Table, Any], pa.Table] | None = None,
+    num_proc: int = DATASET_NUM_PROC,
     *,
     worker_state: Any = None,
+    standalone_spec: dict[str, Any] | None = None,
 ) -> list[pa.Table]:
-    """Run independent Arrow window work across ``forkserver`` workers over one memory-mapped IPC table."""
+    """Run independent Arrow window work across parallel workers over one memory-mapped IPC table."""
     if not is_scratch_map_scope():
         raise RuntimeError(
             f"run_scratch_arrow_shards ({operation_name!r}) requires an active single-process "
@@ -492,8 +585,19 @@ def run_scratch_arrow_shards(
         if not windows:
             return []
         if not _maps_in_workers(num_proc) or len(windows) == 1:
+            if standalone_spec is not None:
+                return [
+                    text_window_worker.run_standalone_window_slice(source_table.slice(start, length), standalone_spec)
+                    for start, length in windows
+                ]
+            assert worker_fn is not None
             return [worker_fn(source_table.slice(start, length), worker_state) for start, length in windows]
 
+        workers = min(num_proc, len(windows))
+        if standalone_spec is not None:
+            return _run_standalone_subprocess_pool(source_table, windows, workers, standalone_spec)
+
+        assert worker_fn is not None
         fd, ipc_path = tempfile.mkstemp(
             prefix="halo-ipc-", suffix=".arrow", dir=_resolve_scratch_ipc_dir(source_table.nbytes)
         )
@@ -501,14 +605,10 @@ def run_scratch_arrow_shards(
         head_entry = os.path.abspath(sys.path[0]) if sys.path else ""
         had_py_path = "PYTHONPATH" in os.environ
         prev_py_path = os.environ.get("PYTHONPATH", "")
-        py_entries = [os.path.abspath(p) for p in prev_py_path.split(os.pathsep) if p]
-        updated_py_path = bool(head_entry and (not py_entries or py_entries[0] != head_entry))
         try:
             with pa.OSFile(ipc_path, "wb") as sink, pa.ipc.new_file(sink, source_table.schema) as writer:
                 writer.write_table(source_table)
-            if updated_py_path:
-                os.environ["PYTHONPATH"] = f"{head_entry}{os.pathsep}{prev_py_path}" if prev_py_path else head_entry
-            workers = min(num_proc, len(windows))
+            os.environ["PYTHONPATH"] = _prepend_pythonpath([head_entry], prev_py_path)
             indexed = [(idx, start, length) for idx, (start, length) in enumerate(windows)]
             ctx = multiprocess.get_context("forkserver")
             preload = [
@@ -526,11 +626,10 @@ def run_scratch_arrow_shards(
             pairs.sort(key=lambda item: item[0])
             return [table for _, table in pairs]
         finally:
-            if updated_py_path:
-                if had_py_path:
-                    os.environ["PYTHONPATH"] = prev_py_path
-                else:
-                    os.environ.pop("PYTHONPATH", None)
+            if had_py_path:
+                os.environ["PYTHONPATH"] = prev_py_path
+            else:
+                os.environ.pop("PYTHONPATH", None)
             with contextlib.suppress(OSError):
                 os.unlink(ipc_path)
 
