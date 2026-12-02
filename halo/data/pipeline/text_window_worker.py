@@ -306,15 +306,23 @@ def loaded_heavy_modules() -> list[str]:
 
 
 def _worker_main(argv: list[str]) -> int:
-    in_ipc_path, spec_path, out_dir_str = argv[1], argv[2], argv[3]
-    out_dir = Path(out_dir_str)
-    spec = json.loads(Path(spec_path).read_text(encoding="utf-8"))
+    spec = json.loads(Path(argv[1]).read_text(encoding="utf-8"))
     if spec["mode"] == "tokenize_text":
         resolve_worker_fast_tokenizer(spec["backend_json"], encode_special_tokens=spec["encode_special_tokens"])
+    sys.stdout.write(f"READY {','.join(loaded_heavy_modules())}\n")
+    sys.stdout.flush()
+
+    first_line = sys.stdin.readline().strip()
+    if not first_line:
+        return 0
+    if not first_line.startswith("OPEN "):
+        raise RuntimeError(f"Expected OPEN header from parent, got {first_line!r}")
+    header = json.loads(first_line[5:])
+    in_ipc_path = header["in_ipc"]
+    out_dir = Path(header["out_dir"])
+
     with pa.memory_map(in_ipc_path, "r") as mmap:
         source_table = pa.ipc.open_file(mmap).read_all()
-        sys.stdout.write(f"READY {','.join(loaded_heavy_modules())}\n")
-        sys.stdout.flush()
         for raw_line in sys.stdin:
             line = raw_line.strip()
             if not line:

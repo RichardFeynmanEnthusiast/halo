@@ -463,22 +463,22 @@ def _prepend_pythonpath(entries: list[str], prev_py_path: str) -> str:
     return os.pathsep.join(ordered)
 
 
-def _run_standalone_subprocess_pool(
-    source_table: pa.Table,
-    windows: list[tuple[int, int]],
-    workers: int,
+@contextlib.contextmanager
+def prewarm_standalone_workers(
+    num_workers: int,
     standalone_spec: dict[str, Any],
-) -> list[pa.Table]:
-    """Dispatch Arrow windows dynamically across ``posix_spawn`` worker processes that never import ``halo``."""
-    ipc_dir = Path(tempfile.mkdtemp(prefix="halo-ipc-", dir=_resolve_scratch_ipc_dir(source_table.nbytes)))
+    estimated_bytes: int,
+):
+    """Pre-spawn ``posix_spawn`` text workers so Python/Arrow/Rust-tokenizer init overlaps parent filtering."""
+    if not is_scratch_map_scope() or not _maps_in_workers(num_workers):
+        yield None
+        return
+
+    ipc_dir = Path(tempfile.mkdtemp(prefix="halo-ipc-", dir=_resolve_scratch_ipc_dir(estimated_bytes)))
     procs: list[subprocess.Popen[str]] = []
     try:
-        in_ipc_path = ipc_dir / "input.arrow"
         spec_path = ipc_dir / "spec.json"
-        with pa.OSFile(str(in_ipc_path), "wb") as sink, pa.ipc.new_file(sink, source_table.schema) as writer:
-            writer.write_table(source_table)
         spec_path.write_text(json.dumps(standalone_spec), encoding="utf-8")
-
         worker_file = str(Path(text_window_worker.__file__).resolve())
         worker_env = {
             **os.environ,
@@ -490,20 +490,66 @@ def _run_standalone_subprocess_pool(
             "RAYON_NUM_THREADS": "1",
             "TOKENIZERS_PARALLELISM": "false",
         }
-        pending: deque[tuple[int, tuple[int, int]]] = deque(enumerate(windows))
+        for _ in range(num_workers):
+            proc = subprocess.Popen(
+                [sys.executable, worker_file, str(spec_path)],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                bufsize=1,
+                env=worker_env,
+            )
+            procs.append(proc)
+        yield (ipc_dir, procs)
+    finally:
+        for proc in procs:
+            if proc.poll() is None:
+                with contextlib.suppress(OSError):
+                    proc.kill()
+                with contextlib.suppress(OSError):
+                    proc.wait()
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                if stream is not None:
+                    with contextlib.suppress(OSError):
+                        stream.close()
+        shutil.rmtree(ipc_dir, ignore_errors=True)
+
+
+def _run_standalone_subprocess_pool(
+    source_table: pa.Table,
+    windows: list[tuple[int, int]],
+    workers: int,
+    standalone_spec: dict[str, Any],
+    *,
+    dispatch_order: list[int] | None = None,
+    prewarmed: tuple[Path, list[subprocess.Popen[str]]] | None = None,
+) -> list[pa.Table]:
+    """Dispatch Arrow windows dynamically across ``posix_spawn`` worker processes that never import ``halo``."""
+    with (
+        contextlib.nullcontext(prewarmed)
+        if prewarmed is not None
+        else prewarm_standalone_workers(workers, standalone_spec, source_table.nbytes)
+    ) as pool_handle:
+        assert pool_handle is not None
+        ipc_dir, all_procs = pool_handle
+        in_ipc_path = ipc_dir / "input.arrow"
+        with pa.OSFile(str(in_ipc_path), "wb") as sink, pa.ipc.new_file(sink, source_table.schema) as writer:
+            writer.write_table(source_table)
+
+        active_procs = all_procs[:workers]
+        for extra in all_procs[workers:]:
+            if extra.stdin is not None:
+                with contextlib.suppress(OSError):
+                    extra.stdin.close()
+            extra.wait()
+
+        open_cmd = "OPEN " + json.dumps({"in_ipc": str(in_ipc_path), "out_dir": str(ipc_dir)}) + "\n"
+        order = dispatch_order if dispatch_order is not None else list(range(len(windows)))
+        pending: deque[tuple[int, tuple[int, int]]] = deque((idx, windows[idx]) for idx in order)
         in_flight: dict[int, int | None] = {}
         with selectors.DefaultSelector() as sel:
-            for _ in range(workers):
-                proc = subprocess.Popen(
-                    [sys.executable, worker_file, str(in_ipc_path), str(spec_path), str(ipc_dir)],
-                    stdin=subprocess.PIPE,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    text=True,
-                    bufsize=1,
-                    env=worker_env,
-                )
-                procs.append(proc)
+            for proc in active_procs:
                 in_flight[proc.pid] = None
                 assert proc.stdout is not None
                 sel.register(proc.stdout, selectors.EVENT_READ, proc)
@@ -521,9 +567,11 @@ def _run_standalone_subprocess_pool(
                         )
                     parts = line.strip().split()
                     tag = parts[0] if parts else ""
+                    opened_now = False
                     if tag == "READY" and in_flight.get(proc.pid) is None:
                         if len(parts) > 1 and parts[1]:
                             raise RuntimeError(f"Standalone worker unexpectedly imported heavy modules: {parts[1]}")
+                        opened_now = True
                     elif tag == "DONE" and len(parts) == 2 and int(parts[1]) == in_flight.get(proc.pid):
                         pass
                     else:
@@ -532,6 +580,8 @@ def _run_standalone_subprocess_pool(
                     if pending:
                         next_idx, (start, length) = pending.popleft()
                         in_flight[proc.pid] = next_idx
+                        if opened_now:
+                            proc.stdin.write(open_cmd)
                         proc.stdin.write(f"{next_idx} {start} {length}\n")
                         proc.stdin.flush()
                     else:
@@ -539,7 +589,7 @@ def _run_standalone_subprocess_pool(
                         sel.unregister(proc.stdout)
                         proc.stdin.close()
 
-        for proc in procs:
+        for proc in active_procs:
             rc = proc.wait()
             if rc != 0:
                 err = proc.stderr.read() if proc.stderr is not None else ""
@@ -550,18 +600,6 @@ def _run_standalone_subprocess_pool(
             with pa.OSFile(str(ipc_dir / f"out-{idx}.arrow"), "rb") as source:
                 tables.append(pa.ipc.open_file(source).read_all())
         return tables
-    finally:
-        for proc in procs:
-            if proc.poll() is None:
-                with contextlib.suppress(OSError):
-                    proc.kill()
-                with contextlib.suppress(OSError):
-                    proc.wait()
-            for stream in (proc.stdin, proc.stdout, proc.stderr):
-                if stream is not None:
-                    with contextlib.suppress(OSError):
-                        stream.close()
-        shutil.rmtree(ipc_dir, ignore_errors=True)
 
 
 def run_scratch_arrow_shards(
@@ -573,6 +611,8 @@ def run_scratch_arrow_shards(
     *,
     worker_state: Any = None,
     standalone_spec: dict[str, Any] | None = None,
+    dispatch_order: list[int] | None = None,
+    prewarmed_workers: tuple[Path, list[subprocess.Popen[str]]] | None = None,
 ) -> list[pa.Table]:
     """Run independent Arrow window work across parallel workers over one memory-mapped IPC table."""
     if not is_scratch_map_scope():
@@ -595,7 +635,14 @@ def run_scratch_arrow_shards(
 
         workers = min(num_proc, len(windows))
         if standalone_spec is not None:
-            return _run_standalone_subprocess_pool(source_table, windows, workers, standalone_spec)
+            return _run_standalone_subprocess_pool(
+                source_table,
+                windows,
+                workers,
+                standalone_spec,
+                dispatch_order=dispatch_order,
+                prewarmed=prewarmed_workers,
+            )
 
         assert worker_fn is not None
         fd, ipc_path = tempfile.mkstemp(

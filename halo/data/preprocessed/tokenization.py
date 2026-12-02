@@ -1,5 +1,6 @@
 """Offline tokenization of a corpus: text and VLM rows to input_ids, attention_mask and baked labels."""
 
+import contextlib
 import functools
 import logging
 import uuid
@@ -30,6 +31,7 @@ from halo.data.pipeline.coordinated_map import (
     coordinated_filter,
     coordinated_map,
     is_scratch_map_scope,
+    prewarm_standalone_workers,
     resolve_map_num_proc,
     run_scratch_arrow_shards,
 )
@@ -276,6 +278,15 @@ def _dataset_from_arrow_table(table: pa.Table, features: Features | None = None)
     )
 
 
+def _lpt_window_order(filtered_col: pa.Array | pa.ChunkedArray, windows: list[tuple[int, int]]) -> list[int]:
+    """Longest-Processing-Time-First window order by UTF-8 byte sum; output tables still reassemble in ``0..N-1``."""
+    byte_lengths = pc.binary_length(filtered_col).to_numpy(zero_copy_only=False)
+    return sorted(
+        range(len(windows)),
+        key=lambda idx: -int(byte_lengths[windows[idx][0] : windows[idx][0] + windows[idx][1]].sum()),
+    )
+
+
 def _run_scratch_text_windows(
     dataset: Dataset,
     tokenizer: Any,
@@ -288,78 +299,95 @@ def _run_scratch_text_windows(
 ) -> pa.Table:
     use_int32 = uses_int32_token_ids(tokenizer)
     original_len = len(dataset)
-    filtered_col = _filter_non_empty_texts(dataset, config.text_field)
-    kept_len = len(filtered_col)
     context = f"tokenization of '{split_name}' (rows over max_length={config.max_length})"
     truncate = pack_strategy is None and not config.pack_sequences
     num_proc = resolve_map_num_proc(config.num_proc)
-    if kept_len == 0:
-        _check_non_empty_split(
-            original_len, 0, config, split_name, stage="tokenization", cause=_TOKENIZE_DROP_CAUSE, context=context
-        )
-        empty_table = encode_text_batch_table(
-            [],
-            max_length=config.max_length,
-            eos_id=None,
-            append_eos=False,
-            truncate=False,
-            include_attention_mask=include_attention_mask,
-            use_int32=use_int32,
-        )
-        if pack_strategy is not None:
-            empty_table = pack_arrow_table(empty_table, config.max_length, pack_strategy)
-        run_scratch_arrow_shards(
-            operation_name,
-            empty_table,
-            [],
-            num_proc=num_proc,
-            standalone_spec={"mode": "pack_only", "max_length": config.max_length, "pack_strategy": "bfd"},
-        )
-        return empty_table
-
     use_fast, backend_json, encode_special_tokens = resolve_fast_backend(tokenizer)
-    source_table = pa.table({"text": filtered_col})
-    windows = _text_window_ranges(kept_len)
-    if use_fast and backend_json is not None:
-        tables = run_scratch_arrow_shards(
-            operation_name,
-            source_table,
-            windows,
-            num_proc=num_proc,
-            standalone_spec={
-                "mode": "tokenize_text",
-                "backend_json": backend_json,
-                "encode_special_tokens": encode_special_tokens,
-                "max_length": config.max_length,
-                "eos_id": tokenizer.eos_token_id,
-                "append_eos": config.append_eos,
-                "truncate": truncate,
-                "include_attention_mask": include_attention_mask,
-                "use_int32": use_int32,
-                "pack_strategy": pack_strategy,
-            },
-        )
-    else:
-        encode_kwargs = {
-            "backend_json": None,
+    standalone_spec = (
+        {
+            "mode": "tokenize_text",
+            "backend_json": backend_json,
             "encode_special_tokens": encode_special_tokens,
-            "tokenizer": tokenizer,
             "max_length": config.max_length,
             "eos_id": tokenizer.eos_token_id,
             "append_eos": config.append_eos,
             "truncate": truncate,
             "include_attention_mask": include_attention_mask,
             "use_int32": use_int32,
-            "texts_pre_filtered": True,
+            "pack_strategy": pack_strategy,
         }
-        tables = run_scratch_arrow_shards(
-            operation_name,
-            source_table,
-            windows,
-            _process_text_window,
-            num_proc=num_proc,
-            worker_state=(encode_kwargs, pack_strategy),
-        )
+        if use_fast and backend_json is not None
+        else None
+    )
+    window_count_hint = (original_len + PACK_BATCH_ROWS - 1) // PACK_BATCH_ROWS
+    workers_hint = min(num_proc, window_count_hint) if window_count_hint > 1 else 0
+    estimated_bytes = int(getattr(dataset.data, "nbytes", 0))
+
+    with (
+        prewarm_standalone_workers(workers_hint, standalone_spec, estimated_bytes)
+        if standalone_spec is not None and workers_hint > 1
+        else contextlib.nullcontext(None)
+    ) as prewarmed:
+        filtered_col = _filter_non_empty_texts(dataset, config.text_field)
+        kept_len = len(filtered_col)
+        if kept_len == 0:
+            _check_non_empty_split(
+                original_len, 0, config, split_name, stage="tokenization", cause=_TOKENIZE_DROP_CAUSE, context=context
+            )
+            empty_table = encode_text_batch_table(
+                [],
+                max_length=config.max_length,
+                eos_id=None,
+                append_eos=False,
+                truncate=False,
+                include_attention_mask=include_attention_mask,
+                use_int32=use_int32,
+            )
+            if pack_strategy is not None:
+                empty_table = pack_arrow_table(empty_table, config.max_length, pack_strategy)
+            run_scratch_arrow_shards(
+                operation_name,
+                empty_table,
+                [],
+                num_proc=num_proc,
+                standalone_spec={"mode": "pack_only", "max_length": config.max_length, "pack_strategy": "bfd"},
+            )
+            return empty_table
+
+        source_table = pa.table({"text": filtered_col})
+        windows = _text_window_ranges(kept_len)
+        if standalone_spec is not None:
+            dispatch_order = _lpt_window_order(filtered_col, windows) if len(windows) > 1 and num_proc > 1 else None
+            tables = run_scratch_arrow_shards(
+                operation_name,
+                source_table,
+                windows,
+                num_proc=num_proc,
+                standalone_spec=standalone_spec,
+                dispatch_order=dispatch_order,
+                prewarmed_workers=prewarmed,
+            )
+        else:
+            encode_kwargs = {
+                "backend_json": None,
+                "encode_special_tokens": encode_special_tokens,
+                "tokenizer": tokenizer,
+                "max_length": config.max_length,
+                "eos_id": tokenizer.eos_token_id,
+                "append_eos": config.append_eos,
+                "truncate": truncate,
+                "include_attention_mask": include_attention_mask,
+                "use_int32": use_int32,
+                "texts_pre_filtered": True,
+            }
+            tables = run_scratch_arrow_shards(
+                operation_name,
+                source_table,
+                windows,
+                _process_text_window,
+                num_proc=num_proc,
+                worker_state=(encode_kwargs, pack_strategy),
+            )
     combined = pa.concat_tables(tables)
     reported_kept = kept_len if pack_strategy is not None else combined.num_rows
     _check_non_empty_split(

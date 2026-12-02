@@ -343,9 +343,10 @@ def test_standalone_workers_do_not_import_halo_or_torch(tmp_path, tokenizer):
         )
     )
     worker_file = str(Path(text_window_worker.__file__).resolve())
+    open_line = "OPEN " + json.dumps({"in_ipc": str(in_ipc), "out_dir": str(tmp_path)})
     proc = subprocess.run(
-        [sys.executable, worker_file, str(in_ipc), str(spec_file), str(tmp_path)],
-        input="0 0 2\n",
+        [sys.executable, worker_file, str(spec_file)],
+        input=f"{open_line}\n0 0 2\n",
         text=True,
         capture_output=True,
         check=False,
