@@ -2,11 +2,15 @@
 
 import functools
 import logging
+import uuid
 from collections.abc import Callable
 from typing import Any
 
+import pyarrow as pa
+import pyarrow.compute as pc
 import torch
-from datasets import Dataset, Features
+from datasets import Dataset, DatasetInfo, Features, Sequence, Value
+from datasets.table import InMemoryTable
 from jinja2 import TemplateError
 from PIL import UnidentifiedImageError
 from PIL.Image import DecompressionBombError
@@ -21,9 +25,24 @@ from halo.data.completion_spans import (
     resolve_span_bounds,
 )
 from halo.data.conversation import TEMPLATE_COLUMN_KNOBS, reject_unsupported_media_parts, resolve_json_value
-from halo.data.pipeline.coordinated_map import coordinated_filter, coordinated_map, resolve_map_num_proc
+from halo.data.pipeline.coordinated_map import (
+    PACK_BATCH_ROWS,
+    coordinated_filter,
+    coordinated_map,
+    is_scratch_map_scope,
+    pack_arrow_table,
+    resolve_map_num_proc,
+    run_scratch_arrow_shards,
+)
 from halo.data.pipeline.rejected_rows import is_valid_example, report_rejected_rows
-from halo.data.pipeline.text_rows import build_chat_row_processor, build_text_row_processor, text_render_kwargs
+from halo.data.pipeline.text_rows import (
+    build_chat_batch_processor,
+    build_text_batch_processor,
+    encode_text_batch_table,
+    resolve_fast_backend,
+    text_render_kwargs,
+    uses_int32_token_ids,
+)
 from halo.data.pipeline.vlm_rows import build_vlm_history
 from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.turn_markers import resolve_eos_token_ids, tokenize_response_template
@@ -36,7 +55,10 @@ from halo.data.vlm_render import (
 )
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.model_loading.model_preparation import find_generation_config
-from halo.model_loading.tokenizer_backend import install_processor_backend, resolve_tokenizer_backend
+from halo.model_loading.tokenizer_backend import (
+    install_processor_backend,
+    resolve_tokenizer_backend,
+)
 from halo.model_loading.tokenizer_setup import (
     record_special_token_id,
     reject_unrendered_reasoning_effort,
@@ -59,6 +81,11 @@ _VLM_ROW_DATA_ERRORS = (
 
 # Rows the fully-masked-labels refusal probes at each end of a baked split.
 _LABEL_PROBE_ROWS = 64
+
+_TOKENIZE_DROP_CAUSE = (
+    "a wrong field name (check conversation_field / text_field) or an "
+    "assistant_message_template that does not match the rendered assistant turn"
+)
 
 
 def _completion_only_labels(
@@ -103,6 +130,27 @@ def resolve_label_eos_token_ids(config: PreprocessingConfig, tokenizer: PreTrain
     return resolve_eos_token_ids(tokenizer, hf_config, generation_config)
 
 
+def _check_non_empty_split(
+    original_len: int,
+    filtered_len: int,
+    config: PreprocessingConfig,
+    split_name: str,
+    *,
+    stage: str,
+    cause: str,
+    context: str,
+) -> None:
+    """Refuses a split that lost every row: a config error, and ``cause`` names the ones that apply to ``stage``."""
+    if original_len > 0 and filtered_len == 0:
+        raise ValueError(
+            f"Every example in the '{split_name}' split was dropped during {stage} "
+            f"({original_len} → 0). The usual cause is {cause}, not max_length={config.max_length}. "
+            f"Inspect one raw example against the config."
+        )
+
+    report_rejected_rows(original_len, filtered_len, context)
+
+
 def _drop_rejected_rows(
     tokenized: Dataset,
     config: PreprocessingConfig,
@@ -120,16 +168,7 @@ def _drop_rejected_rows(
         desc=f"filtering {split_name}",
         num_proc=resolve_map_num_proc(config.num_proc),
     )
-    filtered_len = len(tokenized)
-
-    if original_len > 0 and filtered_len == 0:
-        raise ValueError(
-            f"Every example in the '{split_name}' split was dropped during {stage} "
-            f"({original_len} → 0). The usual cause is {cause}, not max_length={config.max_length}. "
-            f"Inspect one raw example against the config."
-        )
-
-    report_rejected_rows(original_len, filtered_len, context)
+    _check_non_empty_split(original_len, len(tokenized), config, split_name, stage=stage, cause=cause, context=context)
     return tokenized
 
 
@@ -152,25 +191,165 @@ def _reject_fully_masked_labels(tokenized: Dataset, split_name: str) -> None:
         )
 
 
-def _row_processor(
-    config: PreprocessingConfig, tokenizer: PreTrainedTokenizer, eos_token_ids: frozenset[int] | None
+def _batch_processor(
+    config: PreprocessingConfig,
+    tokenizer: PreTrainedTokenizer,
+    eos_token_ids: frozenset[int] | None,
+    *,
+    include_attention_mask: bool,
 ) -> Callable:
-    """A packed raw-text artifact leaves the overflow to the strategy."""
+    """Batched text/chat processor dropping rejected rows inline and omitting ``attention_mask`` when packing."""
     if config.mode == "text":
-        return build_text_row_processor(
+        return build_text_batch_processor(
             tokenizer=tokenizer,
             max_length=config.max_length,
             text_field=config.text_field,
             append_eos=config.append_eos,
             truncate=not config.pack_sequences,
+            include_attention_mask=include_attention_mask,
         )
-    return build_chat_row_processor(
+    return build_chat_batch_processor(
         tokenizer=tokenizer,
         max_length=config.max_length,
-        add_generation_prompt=False,
         eos_token_ids=eos_token_ids,
+        include_attention_mask=include_attention_mask,
         **text_render_kwargs(config),
     )
+
+
+def _filter_non_empty_texts(dataset: Dataset, text_field: str) -> pa.Array | pa.ChunkedArray:
+    """Keep only valid, non-empty string rows across string, large_string, string_view, and dictionary columns."""
+    if text_field not in dataset.column_names or len(dataset) == 0:
+        return pa.array([], type=pa.large_string())
+    col = dataset.data.column(text_field)
+    typ = col.type
+    if pa.types.is_dictionary(typ):
+        value_type = typ.value_type
+        if (
+            pa.types.is_string(value_type)
+            or pa.types.is_large_string(value_type)
+            or pa.types.is_string_view(value_type)
+        ):
+            raw_chunks = col.chunks if isinstance(col, pa.ChunkedArray) else [col]
+            decoded_type = pa.large_string() if pa.types.is_string_view(value_type) else value_type
+            chunks = [
+                (
+                    pa.DictionaryArray.from_arrays(chunk.indices, chunk.dictionary.cast(pa.large_string()))
+                    if pa.types.is_string_view(value_type)
+                    else chunk
+                ).dictionary_decode()
+                for chunk in raw_chunks
+            ]
+            col = pa.chunked_array(chunks, type=decoded_type)
+            typ = col.type
+    elif pa.types.is_string_view(typ):
+        col = col.cast(pa.large_string())
+        typ = col.type
+    indices = getattr(dataset, "_indices", None)
+    if indices is not None:
+        col = col.take(indices.column(0))
+    if pa.types.is_string(typ) or pa.types.is_large_string(typ):
+        mask = pc.and_kleene(pc.is_valid(col), pc.greater(pc.binary_length(col), 0))
+        return col if pc.all(mask, skip_nulls=False).as_py() is True else pc.filter(col, mask)
+    return pa.array([text for text in col.to_pylist() if isinstance(text, str) and text], type=pa.large_string())
+
+
+def _text_window_ranges(total_rows: int) -> list[tuple[int, int]]:
+    return [(start, min(PACK_BATCH_ROWS, total_rows - start)) for start in range(0, total_rows, PACK_BATCH_ROWS)]
+
+
+def _process_text_window(window_table: pa.Table, state: tuple[dict[str, Any], str | None]) -> pa.Table:
+    encode_kwargs, pack_strategy = state
+    table = encode_text_batch_table(window_table.column("text").to_pylist(), **encode_kwargs)
+    if pack_strategy is not None:
+        return pack_arrow_table(table, encode_kwargs["max_length"], pack_strategy)
+    return table
+
+
+def _pack_tokenized_window(window_table: pa.Table, state: tuple[int, str]) -> pa.Table:
+    max_length, strategy = state
+    return pack_arrow_table(window_table, max_length, strategy)
+
+
+def _dataset_from_arrow_table(table: pa.Table, features: Features | None = None) -> Dataset:
+    if features is None:
+        features = Features({field.name: Sequence(Value(str(field.type.value_type))) for field in table.schema})
+    return Dataset(
+        InMemoryTable(table),
+        info=DatasetInfo(features=features),
+        fingerprint=uuid.uuid4().hex[:16],
+    )
+
+
+def _run_scratch_text_windows(
+    dataset: Dataset,
+    tokenizer: Any,
+    config: PreprocessingConfig,
+    split_name: str,
+    *,
+    operation_name: str,
+    include_attention_mask: bool,
+    pack_strategy: str | None,
+) -> pa.Table:
+    use_int32 = uses_int32_token_ids(tokenizer)
+    original_len = len(dataset)
+    filtered_col = _filter_non_empty_texts(dataset, config.text_field)
+    kept_len = len(filtered_col)
+    context = f"tokenization of '{split_name}' (rows over max_length={config.max_length})"
+    truncate = pack_strategy is None and not config.pack_sequences
+    if kept_len == 0:
+        _check_non_empty_split(
+            original_len, 0, config, split_name, stage="tokenization", cause=_TOKENIZE_DROP_CAUSE, context=context
+        )
+        empty_table = encode_text_batch_table(
+            [],
+            max_length=config.max_length,
+            eos_id=None,
+            append_eos=False,
+            truncate=False,
+            include_attention_mask=include_attention_mask,
+            use_int32=use_int32,
+        )
+        if pack_strategy is not None:
+            empty_table = pack_arrow_table(empty_table, config.max_length, pack_strategy)
+        run_scratch_arrow_shards(
+            operation_name, empty_table, [], _pack_tokenized_window, resolve_map_num_proc(config.num_proc)
+        )
+        return empty_table
+
+    use_fast, backend_json, encode_special_tokens = resolve_fast_backend(tokenizer)
+    encode_kwargs = {
+        "backend_json": backend_json,
+        "encode_special_tokens": encode_special_tokens,
+        "tokenizer": None if use_fast else tokenizer,
+        "max_length": config.max_length,
+        "eos_id": tokenizer.eos_token_id,
+        "append_eos": config.append_eos,
+        "truncate": truncate,
+        "include_attention_mask": include_attention_mask,
+        "use_int32": use_int32,
+        "texts_pre_filtered": True,
+    }
+    tables = run_scratch_arrow_shards(
+        operation_name,
+        pa.table({"text": filtered_col}),
+        _text_window_ranges(kept_len),
+        _process_text_window,
+        resolve_map_num_proc(config.num_proc),
+        worker_state=(encode_kwargs, pack_strategy),
+    )
+    combined = pa.concat_tables(tables)
+    reported_kept = kept_len if pack_strategy is not None else combined.num_rows
+    _check_non_empty_split(
+        original_len,
+        reported_kept,
+        config,
+        split_name,
+        stage="tokenization",
+        cause=_TOKENIZE_DROP_CAUSE,
+        context=context,
+    )
+    return combined
 
 
 def _bake_labels(
@@ -221,38 +400,119 @@ def tokenize_dataset(
     split_name: str = "train",
     *,
     eos_token_ids: frozenset[int] | None = None,
+    include_attention_mask: bool | None = None,
 ) -> Dataset:
-    """Input_ids and attention_mask, plus labels under ``train_on_completions_only``; resolves unset terminators.
-    Refuses ``reasoning_effort_field`` under a template that renders no level, as run setup does, since a run training
-    the baked rows renders none of them."""
+    """Input_ids and optional attention_mask (omitted when packing unless requested), plus labels under
+    ``train_on_completions_only``; resolves unset terminators. Refuses ``reasoning_effort_field`` under a template
+    that renders no level, as run setup does, since a run training the baked rows renders none of them."""
     reject_unrendered_reasoning_effort(tokenizer, config.reasoning_effort_field)
     tokenizer = resolve_tokenizer_backend(tokenizer, config.tokenizer_backend)
     if config.mode != "text" and eos_token_ids is None:
         eos_token_ids = resolve_label_eos_token_ids(config, tokenizer)
 
     logger.info(f"Tokenizing {split_name} split ({len(dataset)} examples)...")
-    tokenized = coordinated_map(
-        dataset,
-        _row_processor(config, tokenizer, eos_token_ids),
-        desc=f"tokenizing {split_name}",
-        num_proc=resolve_map_num_proc(config.num_proc),
-        # Every source column goes, as at runtime: a source `labels` column would otherwise be baked as targets.
-        remove_columns=list(dataset.column_names),
+    original_len = len(dataset)
+    num_proc = resolve_map_num_proc(config.num_proc)
+    if include_attention_mask is None:
+        include_attention_mask = not config.pack_sequences
+    use_int32 = uses_int32_token_ids(tokenizer)
+    dtype = "int32" if use_int32 else "int64"
+    features = Features(
+        {
+            "input_ids": Sequence(Value(dtype)),
+            **({"attention_mask": Sequence(Value(dtype))} if include_attention_mask else {}),
+        }
     )
-    tokenized = _drop_rejected_rows(
-        tokenized,
-        config,
-        split_name,
-        stage="tokenization",
-        cause=(
-            "a wrong field name (check conversation_field / text_field) or an "
-            "assistant_message_template that does not match the rendered assistant turn"
-        ),
-        context=f"tokenization of '{split_name}' (rows over max_length={config.max_length})",
-    )
+    if config.mode == "text" and is_scratch_map_scope():
+        table = _run_scratch_text_windows(
+            dataset,
+            tokenizer,
+            config,
+            split_name,
+            operation_name=f"map operation (tokenizing {split_name})",
+            include_attention_mask=include_attention_mask,
+            pack_strategy=None,
+        )
+        tokenized = _dataset_from_arrow_table(table, features)
+    else:
+        tokenized = coordinated_map(
+            dataset,
+            _batch_processor(config, tokenizer, eos_token_ids, include_attention_mask=include_attention_mask),
+            desc=f"tokenizing {split_name}",
+            num_proc=num_proc,
+            batched=True,
+            features=features,
+            # Every source column goes, as at runtime: a source `labels` column would otherwise be baked as targets.
+            remove_columns=list(dataset.column_names),
+            cache_key_extras={
+                "include_attention_mask": include_attention_mask,
+                **(text_render_kwargs(config) if config.mode != "text" else {}),
+            },
+        )
+        _check_non_empty_split(
+            original_len,
+            len(tokenized),
+            config,
+            split_name,
+            stage="tokenization",
+            cause=_TOKENIZE_DROP_CAUSE,
+            context=f"tokenization of '{split_name}' (rows over max_length={config.max_length})",
+        )
     tokenized = _bake_labels(tokenized, tokenizer, config, split_name, eos_token_ids)
     _reject_fully_masked_labels(tokenized, split_name)
     return tokenized
+
+
+def bake_packed_text_split(
+    split_data: Dataset,
+    tokenizer: Any,
+    config: PreprocessingConfig,
+    split_name: str = "train",
+) -> Dataset:
+    """Single-pool batched tokenization and packing in memory, preserving ``PACK_BATCH_ROWS`` pack boundaries."""
+    pack_arrow_table(pa.table({}), config.max_length, config.packing_strategy)
+    reject_unrendered_reasoning_effort(tokenizer, config.reasoning_effort_field)
+    tokenizer = resolve_tokenizer_backend(tokenizer, config.tokenizer_backend)
+
+    logger.info(f"Tokenizing {split_name} split ({len(split_data)} examples)...")
+    if len(split_data) == 0:
+        raise ValueError(f"Cannot pack the {split_name} split: it has no rows.")
+
+    op_name = f"packing the {split_name} split"
+    add_eos = bool(config.append_eos and tokenizer.eos_token_id is not None)
+    if add_eos:
+        packed_table = _run_scratch_text_windows(
+            split_data,
+            tokenizer,
+            config,
+            split_name,
+            operation_name=op_name,
+            include_attention_mask=False,
+            pack_strategy=config.packing_strategy,
+        )
+    else:
+        tokenized_table = _run_scratch_text_windows(
+            split_data,
+            tokenizer,
+            config,
+            split_name,
+            operation_name=f"map operation (tokenizing {split_name})",
+            include_attention_mask=False,
+            pack_strategy=None,
+        )
+        packed_tables = run_scratch_arrow_shards(
+            op_name,
+            tokenized_table,
+            _text_window_ranges(tokenized_table.num_rows),
+            _pack_tokenized_window,
+            resolve_map_num_proc(config.num_proc),
+            worker_state=(config.max_length, config.packing_strategy),
+        )
+        packed_table = pa.concat_tables(packed_tables)
+
+    if packed_table.num_rows == 0:
+        raise ValueError(f"Cannot pack the {split_name} split: it has no rows.")
+    return _dataset_from_arrow_table(packed_table)
 
 
 def _vision_columns(result: Any) -> dict[str, Any]:

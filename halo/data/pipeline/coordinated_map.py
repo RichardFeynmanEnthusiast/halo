@@ -7,12 +7,15 @@ import inspect
 import logging
 import os
 import shutil
+import sys
+import tempfile
 import types
 import uuid
 from collections.abc import Callable
 from typing import Any
 
 import datasets
+import multiprocess
 import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
@@ -34,15 +37,21 @@ from halo.hardware import available_cpu_count
 from halo.runtime.collectives import broadcast_from_rank0
 from halo.runtime.consensus import store_join_recorded_failure
 from halo.runtime.filesystem import fs_aware_makedirs, is_fs_load_rank
-from halo.runtime.ranks import get_global_rank, get_local_world_size, is_local_main_process
+from halo.runtime.ranks import get_global_rank, get_local_world_size, is_local_main_process, is_multi_rank_run
 
 logger = logging.getLogger(__name__)
 
+# The rows TRL's ``pack_dataset`` packs as one unit: its batched map leaves ``batch_size`` at the datasets default.
+PACK_BATCH_ROWS = inspect.signature(Dataset.map).parameters["batch_size"].default
+_SHM_DIR = "/dev/shm"
+_MIN_SHM_HEADROOM_BYTES = 64 * (1 << 20)
+
 # Where :func:`scratch_dataset_maps` redirects coordinated operations, for its block.
 _scratch_cache_dir: str | None = None
-
-# The rows TRL's ``pack_dataset`` packs as one unit: its batched map leaves ``batch_size`` at the datasets default.
-_PACK_BATCH_ROWS = inspect.signature(Dataset.map).parameters["batch_size"].default
+_ipc_worker_mmap: pa.MemoryMappedFile | None = None
+_ipc_worker_table: pa.Table | None = None
+_ipc_worker_fn: Callable[[pa.Table, Any], pa.Table] | None = None
+_ipc_worker_state: Any = None
 
 
 def _pack_wrapped_with_document_lengths(examples: pa.Table, seq_length: int) -> pa.Table:
@@ -423,11 +432,119 @@ def coordinated_map_and_filter(
     return filtered
 
 
+def is_scratch_map_scope() -> bool:
+    """Whether single-process scratch maps are active so intermediates can stay in memory."""
+    return _scratch_cache_dir is not None and not is_multi_rank_run()
+
+
+def pack_arrow_table(table: pa.Table, seq_length: int, strategy: str = "bfd") -> pa.Table:
+    """Pack an Arrow batch matching TRL's ``pack_dataset`` per-batch output."""
+    if strategy not in _TRL_PACKERS:
+        raise ValueError(f"Invalid packing strategy {strategy!r}: TRL packs with one of {sorted(_TRL_PACKERS)}.")
+    if table.num_rows == 0:
+        empty = pa.array([], type=pa.list_(pa.int32()))
+        return pa.table({"input_ids": empty, "seq_lengths": empty})
+    return _TRL_PACKERS[strategy](table, seq_length)
+
+
+def _resolve_scratch_ipc_dir(estimated_bytes: int) -> str:
+    if os.path.isdir(_SHM_DIR) and os.access(_SHM_DIR, os.W_OK | os.X_OK):
+        with contextlib.suppress(OSError):
+            if shutil.disk_usage(_SHM_DIR).free >= estimated_bytes * 2 + _MIN_SHM_HEADROOM_BYTES:
+                return _SHM_DIR
+    if _scratch_cache_dir and os.path.isdir(_scratch_cache_dir):
+        return _scratch_cache_dir
+    return tempfile.gettempdir()
+
+
+def _init_scratch_ipc_worker(ipc_path: str, worker_fn: Callable[[pa.Table, Any], pa.Table], worker_state: Any) -> None:
+    global _ipc_worker_mmap, _ipc_worker_table, _ipc_worker_fn, _ipc_worker_state
+    os.environ["RAYON_NUM_THREADS"] = "1"
+    _ipc_worker_mmap = pa.memory_map(ipc_path, "r")
+    _ipc_worker_table = pa.ipc.open_file(_ipc_worker_mmap).read_all()
+    _ipc_worker_fn = worker_fn
+    _ipc_worker_state = worker_state
+
+
+def _run_scratch_ipc_window(window: tuple[int, int, int]) -> tuple[int, pa.Table]:
+    assert _ipc_worker_table is not None and _ipc_worker_fn is not None
+    window_idx, start, length = window
+    return window_idx, _ipc_worker_fn(_ipc_worker_table.slice(start, length), _ipc_worker_state)
+
+
+def run_scratch_arrow_shards(
+    operation_name: str,
+    source_table: pa.Table,
+    windows: list[tuple[int, int]],
+    worker_fn: Callable[[pa.Table, Any], pa.Table],
+    num_proc: int,
+    *,
+    worker_state: Any = None,
+) -> list[pa.Table]:
+    """Run independent Arrow window work across ``forkserver`` workers over one memory-mapped IPC table."""
+    if not is_scratch_map_scope():
+        raise RuntimeError(
+            f"run_scratch_arrow_shards ({operation_name!r}) requires an active single-process "
+            "scratch_dataset_maps scope."
+        )
+
+    def run_windows() -> list[pa.Table]:
+        if not windows:
+            return []
+        if not _maps_in_workers(num_proc) or len(windows) == 1:
+            return [worker_fn(source_table.slice(start, length), worker_state) for start, length in windows]
+
+        fd, ipc_path = tempfile.mkstemp(
+            prefix="halo-ipc-", suffix=".arrow", dir=_resolve_scratch_ipc_dir(source_table.nbytes)
+        )
+        os.close(fd)
+        head_entry = os.path.abspath(sys.path[0]) if sys.path else ""
+        had_py_path = "PYTHONPATH" in os.environ
+        prev_py_path = os.environ.get("PYTHONPATH", "")
+        py_entries = [os.path.abspath(p) for p in prev_py_path.split(os.pathsep) if p]
+        updated_py_path = bool(head_entry and (not py_entries or py_entries[0] != head_entry))
+        try:
+            with pa.OSFile(ipc_path, "wb") as sink, pa.ipc.new_file(sink, source_table.schema) as writer:
+                writer.write_table(source_table)
+            if updated_py_path:
+                os.environ["PYTHONPATH"] = f"{head_entry}{os.pathsep}{prev_py_path}" if prev_py_path else head_entry
+            workers = min(num_proc, len(windows))
+            indexed = [(idx, start, length) for idx, (start, length) in enumerate(windows)]
+            ctx = multiprocess.get_context("forkserver")
+            preload = [
+                mod
+                for mod in dict.fromkeys((__name__, getattr(worker_fn, "__module__", None)))
+                if type(mod) is str and mod != "__main__"
+            ]
+            ctx.set_forkserver_preload(preload)
+            with ctx.Pool(
+                workers,
+                initializer=_init_scratch_ipc_worker,
+                initargs=(ipc_path, worker_fn, worker_state),
+            ) as pool:
+                pairs = pool.map(_run_scratch_ipc_window, indexed, chunksize=1)
+            pairs.sort(key=lambda item: item[0])
+            return [table for _, table in pairs]
+        finally:
+            if updated_py_path:
+                if had_py_path:
+                    os.environ["PYTHONPATH"] = prev_py_path
+                else:
+                    os.environ.pop("PYTHONPATH", None)
+            with contextlib.suppress(OSError):
+                os.unlink(ipc_path)
+
+    result, failure = _run_or_record(run_windows, f"[{operation_name}] Main (rank 0)")
+    if failure is not None:
+        raise failure
+    return result
+
+
 def _pack_batches(batch_starts: pa.Table, rows: Dataset, seq_length: int, strategy: str) -> pa.Table:
-    """Packed rows of each ``_PACK_BATCH_ROWS``-row batch from a ``batch_start``, packed alone as in TRL's map."""
+    """Packed rows of each ``PACK_BATCH_ROWS``-row batch from a ``batch_start``, packed alone as in TRL's map."""
     packer = _TRL_PACKERS[strategy]
     starts = batch_starts.column("batch_start").to_pylist()
-    return pa.concat_tables([packer(rows[start : start + _PACK_BATCH_ROWS], seq_length) for start in starts])
+    return pa.concat_tables([packer(rows[start : start + PACK_BATCH_ROWS], seq_length) for start in starts])
 
 
 def coordinated_pack(
@@ -448,7 +565,7 @@ def coordinated_pack(
     cache_strategy = "wrapped_documents" if strategy == "wrapped" else strategy
     cache_file_name = packed_cache_file_name(documents, cache_strategy, seq_length, split)
     # Workers split the map's input contiguously at any boundary, so its rows are the batches, never the documents.
-    batch_starts = Dataset.from_dict({"batch_start": list(range(0, len(dataset), _PACK_BATCH_ROWS))})
+    batch_starts = Dataset.from_dict({"batch_start": list(range(0, len(dataset), PACK_BATCH_ROWS))})
     num_proc = max(1, min(num_proc, len(batch_starts)))  # no idle worker, and no datasets warning about one
     pack = functools.partial(
         _pack_batches, rows=documents.with_format("arrow"), seq_length=seq_length, strategy=strategy

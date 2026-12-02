@@ -265,11 +265,14 @@ A second run to an output exits before the input loads while another bakes it wi
 (the lock sits beside the scratch directory). Bakes of one output from hosts with different caches are not
 serialized.
 
-Each tokenize, filter, label and pack step writes a full copy of the corpus. The tool writes them to a
-scratch directory under `HF_DATASETS_CACHE`, removed when the bake ends, so peak disk there is those
-copies, plus the baked dataset for an S3 or Hub output. The directory is named after `--output`, so a rerun to the same
-output first removes the copies a killed bake left there. Completion-only labels are stored at the integer
-width of `input_ids` (`int32`).
+Chat bakes drop rejected rows during tokenization and write each tokenize, label and pack step to a scratch
+directory under `HF_DATASETS_CACHE`. VLM bakes write their tokenize and filter steps there, and remove the
+directory when the bake ends. Raw-text bakes filter, tokenize and pack in memory without intermediate map
+caches, staging one temporary Arrow IPC table in `/dev/shm` when space allows or in the scratch directory.
+Peak disk under `HF_DATASETS_CACHE` is any intermediate scratch copies, plus the baked dataset for an S3 or
+Hub output. The directory is named after `--output`, so a rerun to the same output first removes the copies a
+killed bake left there. Completion-only labels are stored at the integer width of `input_ids` (`int32` for
+standard vocabularies).
 
 A map's callable is pickled once per map, not per worker task (`_PickledOnceCallable`,
 `halo/data/pipeline/coordinated_map.py`), so a 190-worker bake of `HuggingFaceH4/ultrachat_200k` takes 69 s as chat
