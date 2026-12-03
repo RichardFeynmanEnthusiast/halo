@@ -1,8 +1,10 @@
 """TRL's SFTTrainer under the trainer spine, with tree packing, router aux-loss weighting, the CP loss and its own loss
 metrics, folded across the world once per log."""
 
+import contextlib
 import inspect
 import logging
+from collections.abc import Callable, Iterator
 from functools import cached_property
 from typing import ClassVar
 
@@ -14,12 +16,16 @@ from trl.trainer.utils import entropy_from_logits
 
 from halo.distributed.context_parallel.sequence_chunks import cp_local_targets, cp_shift_against_full_labels
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
+from halo.model_loading.liger.cross_entropy import FusedHeadLossUnavailable, fused_head_loss
+from halo.model_loading.liger.dispatch import LIGER_APPLIED_CONFIG_ATTR, fused_loss_applied
 from halo.model_loading.tokenizer_setup import resolve_tokenizer
 from halo.models.attention.tree_plan import TREE_ATTENTION_KEY
+from halo.models.introspection.module_tree import hidden_state_backbone
 from halo.models.introspection.unwrapping import base_transformers_model
 from halo.models.moe.balancing import expert_load_token_weights
 from halo.models.moe.config_fields import require_router_aux_loss_coef
 from halo.models.mtp.acceptance import MTP_ACCEPTANCE_GREEDY, MTP_ACCEPTANCE_TV, MTP_SCORED_POSITIONS, MTP_TOP1
+from halo.models.mtp.head import find_mtp_head
 from halo.runtime.ranks import is_global_main_process
 from halo.trainers.construction.ctor_slots import get_ctor_arg, get_ctor_config, resolve_ctor_positions
 from halo.trainers.construction.trainer_rules import reject_cp_packed_collator, reject_multi_document_collator
@@ -29,6 +35,9 @@ from halo.trainers.metrics.world_metrics import WorldMetrics
 logger = logging.getLogger(__name__)
 
 _CTOR_POSITIONS = resolve_ctor_positions(SFTTrainer, "model", "args", "data_collator", "train_dataset")
+# Below 4,096 supervised shift positions, Liger's chunked head GEMMs cost more than one ``lm_head`` projection plus
+# scoped ``LigerCrossEntropyLoss``, while the materialized logits plane stays small.
+_FUSED_HEAD_MIN_TOKENS = 4096
 
 
 def _hand_trl_a_row_stand_in(ctor_args: tuple, kwargs: dict) -> tuple[tuple, dict, torch.utils.data.Dataset | None]:
@@ -69,14 +78,97 @@ def _replace_chunked_nll_loss_type(training_args) -> None:
     training_args.loss_type = "nll"
 
 
+@contextlib.contextmanager
+def _sft_fused_head_scope(
+    base: torch.nn.Module,
+    backbone: torch.nn.Module,
+    head: torch.nn.Linear,
+    head_loss: Callable[..., tuple[torch.Tensor, torch.Tensor]],
+) -> Iterator[None]:
+    """Score a causal-LM forward through ``head_loss`` inside ``base.forward`` while FSDP2 holds ``lm_head`` unsharded,
+    projecting one token on the original head path so no ``[B, S, V]`` logits plane materializes."""
+    state: dict = {"armed": False}
+
+    def capture_call(_module, args, kwargs):
+        call_labels = kwargs.get("labels")
+        if (
+            call_labels is None
+            or call_labels[:, 1:].numel() < _FUSED_HEAD_MIN_TOKENS
+            or kwargs.get("logits_to_keep", 0) != 0
+            or kwargs.get("return_dict") is False
+            or not getattr(base.config, "use_return_dict", True)
+        ):
+            return None
+        state["armed"] = True
+        state["labels"] = call_labels
+        state["num_items"] = kwargs.get("num_items_in_batch")
+        return args, {**kwargs, "labels": None, "logits_to_keep": 1}
+
+    def score_backbone(_module, _inputs, output):
+        if not state["armed"] or "result" in state:
+            return
+        hidden = output.last_hidden_state
+        call_labels = state["labels"]
+        shift_hidden = (
+            hidden[:, hidden.size(1) - call_labels.size(1) : -1]
+            .reshape(-1, hidden.size(-1))
+            .to(dtype=head.weight.dtype)
+        )
+        shift_labels = call_labels[:, 1:].reshape(-1)
+        frozen_head = not head.weight.requires_grad and (head.bias is None or not head.bias.requires_grad)
+        if shift_labels.numel() > 0:
+            loss_sum, predicted = head_loss(shift_hidden, shift_labels, frozen_head=frozen_head)
+            supervised = shift_labels != LABEL_IGNORE_INDEX
+            tokens = supervised.sum()
+            denom = tokens.clamp(min=1) if state["num_items"] is None else state["num_items"]
+            ce_loss = loss_sum / denom
+            accuracy = ((predicted == shift_labels) & supervised).sum() / tokens.clamp(min=1)
+        else:
+            ce_loss = hidden.sum() * 0.0
+            accuracy = hidden.new_zeros((), dtype=torch.float32)
+        state["result"] = (ce_loss, accuracy)
+
+    def attach_loss(_module, _inputs, output):
+        if "result" not in state:
+            return None
+        ce_loss, accuracy = state.pop("result")
+        aux = getattr(output, "aux_loss", None)
+        if aux is not None:
+            ce_loss = ce_loss + require_router_aux_loss_coef(base.config) * aux.to(ce_loss.device, dtype=ce_loss.dtype)
+        output["loss"] = ce_loss
+        output["logits"] = None
+        output["token_accuracy"] = accuracy
+        return output
+
+    # ``prepend=True`` on ``attach_loss`` runs before FSDP2's post-forward hook, so FSDP2 registers its backward
+    # pre-hook on ``output["loss"]`` and ``score_backbone`` runs while ``base.forward`` still holds ``lm_head`` whole.
+    handles = (
+        base.register_forward_pre_hook(capture_call, with_kwargs=True),
+        backbone.register_forward_hook(score_backbone),
+        base.register_forward_hook(attach_loss, prepend=True),
+    )
+    try:
+        yield
+    finally:
+        for handle in handles:
+            handle.remove()
+
+
 @torch.no_grad()
 def _record_loss_metrics(
-    metrics: WorldMetrics, outputs, inputs, labels, cp_shard: tuple[int, int] | None, *, training: bool
+    metrics: WorldMetrics,
+    outputs,
+    inputs,
+    labels,
+    cp_shard: tuple[int, int] | None,
+    *,
+    training: bool,
+    log_logit_metrics: bool = True,
 ) -> None:
     """No collective and no host read. ``cp_shard`` is ``(cp_rank, cp_size)`` when the forward covers its chunk alone;
     a non-final rank's last position then predicts the next chunk's first token, as in the loss."""
     logits = getattr(outputs, "logits", None)
-    if labels is not None and logits is not None:
+    if labels is not None and logits is not None and log_logit_metrics:
         if cp_shard is not None:
             shift_logits, shift_labels = cp_shift_against_full_labels(logits, labels, *cp_shard)
         else:
@@ -86,7 +178,7 @@ def _record_loss_metrics(
         tokens = mask.sum()
         metrics.fraction("mean_token_accuracy", ((shift_logits.argmax(dim=-1) == shift_labels) & mask).sum(), tokens)
         metrics.fraction("entropy", (entropy_from_logits(shift_logits) * mask).sum(), tokens)
-    elif labels is not None and getattr(outputs, "token_accuracy", None) is not None:
+    elif labels is not None and getattr(outputs, "token_accuracy", None) is not None and log_logit_metrics:
         targets = labels[:, 1:] if cp_shard is None else cp_local_targets(labels, *cp_shard)
         tokens = (targets != LABEL_IGNORE_INDEX).sum()
         metrics.fraction("mean_token_accuracy", outputs.token_accuracy * tokens, tokens)
@@ -167,14 +259,24 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
         else:
             self._add_trl_forward_inputs(inputs, prediction_loss_only)
             tree_plan = inputs.get(TREE_ATTENTION_KEY)
-            with expert_load_token_weights(None if tree_plan is None else tree_plan["leaf_count"]):
+            fused_scope = self._fused_head_context(
+                model, inputs, return_outputs=return_outputs, prediction_loss_only=prediction_loss_only
+            )
+            with expert_load_token_weights(None if tree_plan is None else tree_plan["leaf_count"]), fused_scope:
                 loss, outputs = Trainer.compute_loss(
                     self, model, inputs, return_outputs=True, num_items_in_batch=num_items_in_batch
                 )
             loss = self._weigh_router_aux_loss(model, loss, outputs, num_items_in_batch)
         training = self.model.training
+        log_logit_metrics = not (training and getattr(self.args, "logging_strategy", None) == "no")
         _record_loss_metrics(
-            self._loss_metrics["train" if training else "eval"], outputs, inputs, labels, cp_shard, training=training
+            self._loss_metrics["train" if training else "eval"],
+            outputs,
+            inputs,
+            labels,
+            cp_shard,
+            training=training,
+            log_logit_metrics=log_logit_metrics,
         )
         return (loss, outputs) if return_outputs else loss
 
@@ -235,6 +337,64 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
         else:
             hf_loss_scale = self.accelerator.num_processes // self.get_tp_size()
         return loss - forward_added * hf_loss_scale + target
+
+    def _fused_head_context(self, model, inputs, *, return_outputs: bool, prediction_loss_only: bool | None):
+        labels = inputs.get("labels")
+        if (
+            model is None
+            or return_outputs
+            or labels is None
+            or labels[:, 1:].numel() < _FUSED_HEAD_MIN_TOKENS
+            or self.label_smoother is not None
+            or self.compute_loss_func is not None
+        ):
+            return contextlib.nullcontext()
+        loss_only_eval = bool(prediction_loss_only or getattr(self.args, "prediction_loss_only", False))
+        if not self.model.training and not loss_only_eval:
+            return contextlib.nullcontext()
+        resolved = self._sft_fused_head
+        if resolved is None:
+            return contextlib.nullcontext()
+        base, backbone, head, head_loss = resolved
+        if base_transformers_model(model) is not base or not head.weight.is_cuda:
+            return contextlib.nullcontext()
+        return _sft_fused_head_scope(base, backbone, head, head_loss)
+
+    @cached_property
+    def _sft_fused_head(self) -> tuple[torch.nn.Module, torch.nn.Module, torch.nn.Linear, Callable] | None:
+        """``(base, backbone, head, fused_head_loss)`` when this run scores causal-LM losses through Liger's fused
+        head kernel inside ``base.forward``, else ``None`` (covering softcapped and vocabulary-cut heads and multimodal
+        wrappers whose own forward ``lce_forward`` cannot patch)."""
+        config = self.parallelism_config
+        if (
+            self.LOSS_READS_LOGITS
+            or config.is_cp_mode
+            or self._pp_runner is not None
+            or config.pp_size > 1
+            or config.tp_size > 1
+            or getattr(self.args, "loss_type", "nll") != "nll"
+        ):
+            return None
+        model = self._top_level_model()
+        if not isinstance(model, torch.nn.Module):
+            return None
+        base = base_transformers_model(model)
+        applied = getattr(base.config, LIGER_APPLIED_CONFIG_ATTR, None) or {}
+        liger_ce = bool(applied.get("cross_entropy")) or (bool(self.args.use_liger_kernel) and not applied)
+        if not liger_ce or fused_loss_applied(base.config) or self._forward_accepts_skip_logits:
+            return None
+        if find_mtp_head(base) is not None:
+            return None
+        backbone = hidden_state_backbone(base)
+        if backbone is None or backbone is base:
+            return None
+        try:
+            if "logits_to_keep" not in inspect.signature(base.forward).parameters:
+                return None
+            head_loss = fused_head_loss(base)
+        except (TypeError, ValueError, FusedHeadLossUnavailable):
+            return None
+        return base, backbone, base.get_output_embeddings(), head_loss
 
     def log(self, logs: dict[str, float], start_time: float | None = None):
         """Fold the deferred loss-metric sums into ``_metrics`` before the base trainer averages them."""

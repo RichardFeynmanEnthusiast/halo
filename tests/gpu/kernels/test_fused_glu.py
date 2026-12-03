@@ -19,15 +19,24 @@ from halo.kernels.fused_glu import (
     gptoss_glu_eager,
     silu_mul_eager,
     silu_then_clamp_mul_eager,
+    softcapped_silu_mul_eager,
 )
 from tests.common.harness import gpu_test_main, record_check
 from tests.common.numerics import max_abs_rel_err
 from tests.common.rank_log import log
 
 DIM, ALPHA, LIMIT = 2880, 1.702, 7.0
+GATE_SOFTCAP, UP_SOFTCAP = 4.0, 25.0
 # Device memory the int64-offset case needs to hold its >2**31-element tensors.
 LARGE_NUMEL_MIN_GIB = 110
-STANDARD_PAIRS = ((GluCombine.silu(), silu_mul_eager), (GluCombine.gelu_tanh(), gelu_tanh_mul_eager))
+STANDARD_PAIRS = (
+    (GluCombine.silu(), silu_mul_eager),
+    (GluCombine.gelu_tanh(), gelu_tanh_mul_eager),
+    (
+        GluCombine.softcapped_silu(GATE_SOFTCAP, UP_SOFTCAP),
+        lambda gate, up: softcapped_silu_mul_eager(gate, up, GATE_SOFTCAP, UP_SOFTCAP),
+    ),
+)
 STANDARD_DTYPE_TOLS = ((torch.float32, 1e-4), (torch.bfloat16, 5e-2))
 
 
@@ -61,7 +70,11 @@ def test_standard_glu_matches_eager(combine, eager_fn, dtype, tol):
 PACKED_DTYPE_TOLS = ((torch.float32, 1e-5), (torch.bfloat16, 2e-2))
 PACKED_WIDTHS = (704, 2112, 5)
 # Bound 2.0 against inputs of scale 3 fires both clamps on every row.
-PACKED_CLAMPED = (GluCombine.clamped_silu(2.0), GluCombine.clamped_silu(2.0, clamp_activated=True))
+PACKED_CLAMPED = (
+    GluCombine.clamped_silu(2.0),
+    GluCombine.clamped_silu(2.0, clamp_activated=True),
+    GluCombine.softcapped_silu(GATE_SOFTCAP, UP_SOFTCAP),
+)
 PACKED_CLAMPED_WIDTHS = (1536, 5)
 
 
@@ -236,6 +249,9 @@ def test_the_switch_runs_every_combine_eagerly_on_cuda():
         GluCombine.clamped_silu(LIMIT): clamped_silu_mul_eager(gate, up, LIMIT),
         GluCombine.clamped_silu(LIMIT, clamp_activated=True): silu_then_clamp_mul_eager(gate, up, LIMIT),
         GluCombine.gptoss(ALPHA, LIMIT): gptoss_glu_eager(gate, up, ALPHA, LIMIT),
+        GluCombine.softcapped_silu(GATE_SOFTCAP, UP_SOFTCAP): softcapped_silu_mul_eager(
+            gate, up, GATE_SOFTCAP, UP_SOFTCAP
+        ),
     }
     assert {combine.name for combine in eager_forms} == {
         "silu",
@@ -243,6 +259,7 @@ def test_the_switch_runs_every_combine_eagerly_on_cuda():
         "clamped_silu",
         "silu_then_clamp",
         "gptoss",
+        "softcapped_silu",
     }
 
     def no_kernel(*_args):
@@ -281,6 +298,26 @@ def test_one_compile_serves_every_row_count():
     for rows in (1, 17, 33, 48, 1025):
         run(rows)
     assert [_compiled_binaries(kernel) for kernel in kernels] == warm, "a row count compiled a new binary"
+
+
+def test_softcapped_glu_honours_every_cap_pair_and_edge_value():
+    """Runtime softcaps and optional uncapped halves share one compiled binary, and saturating tails keep finite
+    gradients matching fp64 eager."""
+    edge = torch.tensor([-64.0, -25.0, -4.0, -1.0, -1e-3, 0.0, 1e-3, 1.0, 4.0, 25.0, 64.0], device="cuda")
+    for gate_cap, up_cap in ((4.0, 25.0), (0.5, 1.5), (4.0, None), (None, 2.5)):
+        combine = GluCombine.softcapped_silu(gate_cap, up_cap)
+        for dtype, tol in ((torch.float32, 1e-5), (torch.bfloat16, 2e-2)):
+            gate_base = edge.to(dtype).repeat(17, 209)[:, :2304].contiguous()
+            up_base = edge.flip(0).to(dtype).repeat(17, 209)[:, :2304].contiguous()
+            grad = torch.linspace(-1.0, 1.0, gate_base.numel(), device="cuda", dtype=dtype).reshape_as(gate_base)
+            ref_g, ref_u = gate_base.double().requires_grad_(True), up_base.double().requires_grad_(True)
+            ref_out = softcapped_silu_mul_eager(ref_g, ref_u, gate_cap, up_cap)
+            ref_out.backward(grad.double())
+            packed = torch.cat([gate_base, up_base], dim=-1).requires_grad_(True)
+            got_out = combine.packed(packed)
+            got_out.backward(grad)
+            assert max_abs_rel_err(got_out, ref_out) < tol
+            assert max_abs_rel_err(packed.grad, torch.cat([ref_g.grad, ref_u.grad], dim=-1)) < tol
 
 
 def test_large_numel_int64_offset():
@@ -346,6 +383,11 @@ def run(ctx) -> dict:
     record_check(checks, "one_compile_serves_every_row_count", test_one_compile_serves_every_row_count)
     record_check(
         checks, "the_switch_runs_every_combine_eagerly_on_cuda", test_the_switch_runs_every_combine_eagerly_on_cuda
+    )
+    record_check(
+        checks,
+        "softcapped_glu_honours_every_cap_pair_and_edge_value",
+        test_softcapped_glu_honours_every_cap_pair_and_edge_value,
     )
     total_gib = torch.cuda.mem_get_info()[1] / 2**30
     if total_gib >= LARGE_NUMEL_MIN_GIB:

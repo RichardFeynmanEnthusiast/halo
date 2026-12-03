@@ -31,10 +31,10 @@ track: "opt-inkling"
 partner_tracks: ["modal"]
 
 # One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
-title: ""
+title: "Fused Triton softcapped-SwiGLU MoE combine and chunked head loss for Inkling 2 SFT"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
-description: ""
+description: "Add GluCombine.softcapped_silu in halo/kernels/fused_glu.py and wire EPInkling2MoELayer and EPInkling2LoopMoELayer onto it so packed [gate | up] expert projections fuse Inkling 2's gate and up softcaps in place instead of materializing eager fp32 intermediates. Route CUDA causal-LM SFT forwards on softcapped, vocabulary-cut, or composite heads through Liger's chunked fused_head_ce_sum inside base.forward at lm_head's dtype with logits_to_keep=1 once a microbatch reaches 4096 next-token positions, and skip unlogged per-microbatch logit accuracy and entropy scans when logging_strategy is no."
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
@@ -159,7 +159,7 @@ artifacts: []       # paths with logs, traces or profiles
 agents:
   - {name: "Antigravity", model: "Gemini"}          # coding agents used: - {name: "Claude Code", model: "..."}
 notes: ""           # free form: anything else the judges should know
-limitations: ""     # free form: where it does not help, what it costs, what you did not test
+limitations: "Below 4096 next-token positions per microbatch, DistributedSFTTrainer keeps the single lm_head matmul and scoped Liger cross-entropy because Liger's 64-way token chunking launches skinny matmuls at small token counts. _sft_fused_head_scope leaves CP, TP, PP, MTP heads, label smoothing, custom compute_loss_func, and logit-reading trainers on their existing loss path. Full multi-repeat compare.py reference measurements have not been recorded yet."     # free form: where it does not help, what it costs, what you did not test
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.

@@ -235,6 +235,17 @@ class FusedHeadLossUnavailable(ValueError):
     """Liger's fused linear cross-entropy cannot reproduce a model's head path; the message says why."""
 
 
+def _resolve_chunk_mem_const(hidden: torch.Tensor, vocab_size: int) -> int:
+    """Size Liger's transient logits chunk to :func:`logit_chunk_rows`: ``chunk_mem_const=1`` bounds it to ``N * H``,
+    splitting a small batch over a wide vocabulary into dozens of skinny GEMMs that re-stream ``lm_head.weight``."""
+    rows, hidden_size = hidden.shape
+    if rows == 0 or hidden_size == 0 or vocab_size == 0:
+        return 1
+    budget_rows = logit_chunk_rows(vocab_size)
+    max_chunks = (rows + budget_rows - 1) // budget_rows
+    return max(1, (vocab_size + max_chunks * hidden_size - 1) // (max_chunks * hidden_size))
+
+
 def fused_head_ce_sum(
     head: nn.Linear,
     transform: HeadTransform,
@@ -254,6 +265,11 @@ def fused_head_ce_sum(
     fused_hidden = transform.scale_hidden(hidden)
     if transform.logit_scale is not None:
         fused_hidden = fused_hidden * transform.logit_scale
+    chunk_kwargs = {}
+    if fused_hidden.is_cuda:
+        chunk_mem_const = _resolve_chunk_mem_const(fused_hidden, weight.size(0))
+        if chunk_mem_const > 1:
+            chunk_kwargs["chunk_mem_const"] = chunk_mem_const
     result = liger_fused_linear_cross_entropy(
         fused_hidden,
         weight,
@@ -264,6 +280,7 @@ def fused_head_ce_sum(
         softcap=transform.softcap,
         accum_dtype=torch.float32,
         return_predicted_tokens=True,
+        **chunk_kwargs,
     )
     return result.loss, result.predicted_tokens
 
