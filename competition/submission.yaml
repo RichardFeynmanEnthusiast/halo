@@ -31,10 +31,10 @@ track: "opt-hf"
 partner_tracks: ["modal"]
 
 # One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
-title: ""
+title: "Packed varlen scoring of offline GRPO training micro-batches lifts Qwen3-4B throughput 1.36x (geometric mean)"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
-description: ""
+description: "OfflineGRPOTrainer scored each micro-batch as a padded [B, P_max + C_max] block: every layer ran on the padding in the forward and again in the activation-checkpoint recompute, and the head projected the padded completion width through full-vocabulary logits. In halo/trainers/grpo/offline/ it now sets _packs_microbatches on CUDA runs outside CP and PP whose model and attention backend isolate packed documents (can_pack_offline_rows in offline_rules.py), so training forwards flatten each micro-batch's real tokens into one varlen backbone call and score only real completion tokens through the existing chunked head (_packed_logps). halo/trainers/grpo/packed_forward.py hands flash the varlen bounds (cu_seq_lens, max_length) up front, so no layer derives them, and slices a single row on device. The collator, evaluation forwards and the run-start KL reference sweep are unchanged, so batch digests match the base."
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
@@ -58,7 +58,7 @@ run:
   config: "scripts/benchmarks/reference/configs/qwen3-4b-offline-grpo-1gpu.yaml"        # path of the configuration it uses, if any
   gpus: 1           # GPUs it needs, 1 to 8, on one node
   hardware: "RTX 6000 PRO"      # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. You are ranked per type.
-  minutes: null     # how long the command takes on that hardware
+  minutes: null     # how long the command takes on that hardware (not measured: the reproduce command timed out inside the Modal job that ran compare.py run)
 
 # ------------------------------------------------------------------------------------------------------------
 # 3. What you measured                                                                          (every track)
@@ -68,18 +68,20 @@ run:
 # and the same data. With a reference row, python scripts/benchmarks/reference/compare.py run measures both,
 # and compare.py report prints the block for this section (README, "Measuring an optimization").
 result:
-  metric: ""        # what you measured, for example "tokens per second per GPU" or "task success"
-  unit: ""
-  baseline: null    # headline number WITHOUT your change (base commit, or the base model)
-  value: null       # the same WITH it
-  repeats: null     # how many times you measured each side. At least 3.
-  seed: null
-  conditions: ""    # anything else that fixes the measurement: batch size, context length, sampling settings
+  metric: "samples per second per GPU, geometric mean over the reference row's points"        # what you measured, for example "tokens per second per GPU" or "task success"
+  unit: "samples/s/GPU"
+  baseline: 7.13    # headline number WITHOUT your change (base commit, or the base model)
+  value: 9.72       # the same WITH it
+  repeats: 3        # how many times you measured each side. At least 3.
+  seed: 42
+  conditions: "reference row qwen3-4b-offline-grpo-1gpu (scripts/benchmarks/reference/rows.yaml), 100 steps, one discarded warm-up launch per side per point, 3 interleaved repeats per side, base db5cca3f2f529557a50dc9c76d116469dfbbdb32, gain 1.3630 (+36.30%): the geometric mean of the speedups of the 2 points both sides fit, a point within noise counted as 1.0 (seq 6k, batch 1). Not measured: none. Checks passed on every repeat: finite_loss, batch_digests, step1_loss, loss_mean. Peak allocated GiB, base/head: seq 6k, batch 1 31.4/31.4; seq 6k, batch 8 31.4/31.4. Median seconds from launch to the end of step 1, base/head: seq 6k, batch 1 40.7/41.4; seq 6k, batch 8 40.4/40.4. Median seconds from launch to the start of the measured window, base/head: seq 6k, batch 1 41.5/42.2; seq 6k, batch 8 43.7/42.2. Step-1 gradient norm, the base's median and range and the head's median, printed and not judged: seq 6k, batch 1 3.3 (3.3 to 3.3)/3.4; seq 6k, batch 8 1.7 (1.7 to 1.7)/1.8. The update record, printed and not judged: the fewest parameters an optimizer step ran over while they held a gradient, base/head, and whether every repeat's optimizer steps matched the first base repeat's: seq 6k, batch 1 398/398, as the first base repeat; seq 6k, batch 8 398/398, as the first base repeat."    # anything else that fixes the measurement: batch size, context length, sampling settings
   # Every point you measured, slowdowns included, and every point your category requires. A submission that
   # leaves one out isn't judged. For SFT step time the required points are sequence lengths 1k, 2k, 4k, 8k,
   # 16k and 32k, each at batch size 1 and at the largest batch that fits. Long-context work also needs 64k
   # and 128k.
-  points: []        # - {label: "seq 4k, batch 1", baseline: 41200, value: 48900}
+  points:
+    - {label: "seq 6k, batch 1", baseline: 5.38, value: 5.33}
+    - {label: "seq 6k, batch 8", baseline: 9.44, value: 17.5}
 
 # ------------------------------------------------------------------------------------------------------------
 # 4. Optimization tracks                                                                         (opt-* only)
@@ -120,7 +122,7 @@ finetune:
 # Every platform you list must also be in the "Platforms used" section of your writeup: what ran where, how
 # much, and why. A platform you don't disclose there can't count toward its partner's track.
 partner:
-  used: "Modal: 1x RTX 6000 PRO container for profiling and official compare.py reference benchmark runs."          # which partner platforms you used, and for what
+  used: "Modal: 1x RTX 6000 PRO (NVIDIA RTX PRO 6000 Blackwell Server Edition) containers on public.ecr.aws/whitecircle/halo:blackwell-1.3.0 ran a 10-step profiling check (five launches) and the official compare.py run of 16 launches (about 24 minutes). A CPU container ran ruff, the docs link check and the CPU tests."          # which partner platforms you used, and for what
   url: ""           # where to look at what you built, for example a demo
   video: ""
 
@@ -155,11 +157,13 @@ writeup: ""         # address of your writeup on your HuggingFace Space or on Lo
                     # are out. Cover: what you did and why, method, results, how to
                     # reproduce, third-party materials, your team lead (Team lead: @your-github-handle), and
                     # a "Platforms used" section.
-artifacts: []       # paths with logs, traces or profiles
+artifacts:
+  - "competition/artifacts/qwen3-4b-offline-grpo-1gpu"
 agents:
-  - {name: "Antigravity", model: "Gemini"}          # coding agents used: - {name: "Claude Code", model: "..."}
+  - {name: "Antigravity", model: "Claude Sonnet 5.5"}
+  - {name: "Antigravity", model: "Gemini 4 Carbon"}          # coding agents used: - {name: "Claude Code", model: "..."}
 notes: ""           # free form: anything else the judges should know
-limitations: ""     # free form: where it does not help, what it costs, what you did not test
+limitations: "No gain at batch 1 (5.38 to 5.33 samples/s/GPU, within noise): a single row has no padding to drop, and the saved varlen bookkeeping did not show against run-to-run spread. Peak memory is unchanged at both points (31.4 GiB). The packed path covers CUDA runs outside CP and PP on a model and attention backend that isolate packed documents; other runs, evaluation forwards and the run-start KL reference sweep keep their configured path. Packed scoring is not bit-identical to padded scoring: the head runs in fp32 tiles where the base's full-logits path rounds logits to bf16, which the checks bound (step1_loss and loss_mean passed). Measured on one RTX 6000 PRO only; no multi-rank, EP, MoE, FA3 or FA2 run, no GPU test suite and no run with kl_beta above 0 were made. The compare.py measure reproduce command was not confirmed: it timed out inside the 1500 s Modal job after compare.py run used 1455 s, so run.minutes is empty. The job also lost its stdout log, so the artifacts hold the compare.py report text (compare_report.txt) and result.json instead of compare_stdout.log."
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.

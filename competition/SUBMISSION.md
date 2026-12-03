@@ -15,16 +15,18 @@ update this file in the same commit as the manifest, and state no number here th
 
 ## What changed and why
 
-<!-- Three to six sentences: what you changed, where in Halo, and why it is better. -->
+Offline GRPO scored every training micro-batch as a padded block, so each layer ran on the padding twice, in the forward and again in the checkpoint recompute, and the head projected the padded completion width. Now `OfflineGRPOTrainer` (`halo/trainers/grpo/offline/`) packs training forwards: on CUDA, outside CP and PP, where the model and its attention backend isolate packed documents (`can_pack_offline_rows`), a micro-batch's real tokens go through the backbone as one varlen call and only real completion tokens reach the existing chunked head. `halo/trainers/grpo/packed_forward.py` also gives flash its varlen bounds up front, so no layer derives them. The collator, evaluation forwards and the run-start KL reference sweep are unchanged.
 
-Pending implementation and verification.
+Changed from the base: `packed_forward.py`, `logprob_scoring.py`, `offline/offline_rules.py`, `offline/trainer.py`, one CPU test file and one docs paragraph in `agent-docs/training-methods/grpo/offline.md`. The reference kit, `pyproject.toml` and `uv.lock` are untouched.
 
 ## Result
 
-<!-- The headline number without and with your change, the unit, and the conditions that fix it: GPU type and
-count, model, sequence length, batch size, seed, repeats. Then one line per measured point, slowdowns included. -->
+Samples per second per GPU, geometric mean over the two points of reference row `qwen3-4b-offline-grpo-1gpu`: 7.13 on the base, 9.72 with the change, 1.3630 times. One RTX 6000 PRO, 100 steps, seed 42, 3 repeats per side, base `db5cca3f2f529557a50dc9c76d116469dfbbdb32`.
 
-Not measured yet.
+- Sequence length 6k, batch 1: 5.38 to 5.33, within noise, counted as 1.0.
+- Sequence length 6k, batch 8: 9.44 to 17.5.
+
+Batch digests, step-1 loss, mean loss and finite losses passed on every repeat. Peak memory is 31.4 GiB on both sides at both points.
 
 ## How to reproduce
 
@@ -32,21 +34,20 @@ Not measured yet.
 python scripts/benchmarks/reference/compare.py measure qwen3-4b-offline-grpo-1gpu --point 6144x8
 ```
 
-<!-- GPUs it needs, the GPU type you measured on, and how many minutes it takes. -->
-
-Runs on 1 `RTX 6000 PRO` GPU; runtime not measured yet.
+Runs on 1 `RTX 6000 PRO` GPU. The runtime is not measured: this command timed out inside the Modal job that ran the full comparison. The full comparison is `compare.py run qwen3-4b-offline-grpo-1gpu --base db5cca3f2f529557a50dc9c76d116469dfbbdb32`. Logs and `result.json` are in `competition/artifacts/qwen3-4b-offline-grpo-1gpu/`.
 
 ## What it builds on
-
-<!-- Anyone else's published work you reused, with links, or "nothing". The same entries as builds_on. -->
 
 Nothing.
 
 ## Limits
 
-<!-- Where it does not help, what it costs, what you did not test. -->
-
-Pending implementation and verification.
+- No gain at batch 1: one row has no padding to drop.
+- Memory does not drop.
+- Only CUDA runs outside CP and PP on packable models take the new path.
+- Packed scoring is not bit-identical to padded scoring: the head runs in fp32 tiles where the base rounds logits to bf16. The loss checks bound the difference.
+- Tested on one RTX 6000 PRO only: no multi-rank, EP, MoE, FA3 or FA2 run, no GPU test suite and no run with KL on.
+- The Modal job lost its stdout log, so the artifacts hold the report text (`compare_report.txt`) and `result.json` in place of `compare_stdout.log`.
 
 ## Acknowledgment
 
