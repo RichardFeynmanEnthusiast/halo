@@ -5,13 +5,13 @@ update this file in the same commit as the manifest, and state no number here th
 
 ## Track
 
-- Track: <!-- for example opt-gemma or ft-gpt-oss -->
-- Model: <!-- its Hub ID, for example openai/gpt-oss-20b: the same value as extra.model in submission.yaml -->
-- Category (optimization tracks): <!-- data-processing | tokenization | sft-step-time | async-rl | weight-sync | other -->
-- Reference row (optimization tracks): <!-- the row ID, the same value as extra.reference_row in submission.yaml -->
-- Best-use tracks: <!-- modal, baseten, nebius, openrouter, firecrawl, lovable, white-circle, or none -->
-- Team lead: <!-- @github-handle -->
-- Branch of the public fork that holds the final code: <!-- for example work -->
+- Track: opt-gpt-oss
+- Model: unsloth/gpt-oss-20b-BF16
+- Category (optimization tracks): weight-sync
+- Reference row (optimization tracks): gpt-oss-20b-weight-sync-ep2
+- Best-use tracks: modal
+- Team lead: @RichardFeynmanEnthusiast
+- Branch of the public fork that holds the final code: opt/gpt-oss-weight-sync
 
 ## What changed and why
 
@@ -22,17 +22,23 @@ update this file in the same commit as the manifest, and state no number here th
 <!-- The headline number without and with your change, the unit, and the conditions that fix it: GPU type and
 count, model, sequence length, batch size, seed, repeats. Then one line per measured point, slowdowns included. -->
 
+Not measured yet.
+
 ## How to reproduce
 
 ```bash
-# the one command from run.command in submission.yaml
+torchrun --nproc_per_node=2 scripts/training/grpo/online.py scripts/benchmarks/reference/configs/gpt-oss-20b-online-grpo-ep2.yaml --attn_implementation=flex_attention --output_dir=/tmp/gpt-oss-20b-weight-sync-ep2
 ```
 
 <!-- GPUs it needs, the GPU type you measured on, and how many minutes it takes. -->
 
+Runs on 3 `H200` GPUs (1 vLLM server GPU and 2 EP2 trainer GPUs); runtime not measured yet.
+
 ## What it builds on
 
 <!-- Anyone else's published work you reused, with links, or "nothing". The same entries as builds_on. -->
+
+Nothing.
 
 ## Limits
 
@@ -42,4 +48,4 @@ count, model, sequence length, batch size, seed, repeats. Then one line per meas
 
 <!-- Filled once per participant, after reading the Competition Terms and the README of this branch. -->
 
-- Rules read and accepted by: <!-- @github-handle, YYYY-MM-DD -->
+- Rules read and accepted by: @RichardFeynmanEnthusiast, 2026-12-01
