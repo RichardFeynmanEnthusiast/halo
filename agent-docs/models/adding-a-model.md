@@ -312,7 +312,7 @@ A node's ranks share the module cache transformers copies remote code into (`HF_
 
 Upstream Liger's `MODEL_TYPE_TO_APPLY_LIGER_FN` doesn't cover every supported model, and covers some only in part. A family that neither registry covers warns at model load that the run trains unfused, and refuses an explicit `liger_kernel_config` key. Add one `LigerFamilySpec` to `halo/model_loading/liger/family_specs.py`; there is no per-family applier module.
 
-1. **Name the classes that fill each role:** `rms_norm`, `gated_rms_norm` (a linear-attention block's `norm(x) * w * act(gate)`, served by `fla`), `glu_mlp`, `causal_lm`.
+1. **Name the classes that fill each role:** `rms_norm`, `unweighted_rms_norm` (a weightless `x * rsqrt(mean(x²) + eps)` normalized in fp32, served by torch's fused `F.rms_norm`), `gated_rms_norm` (a linear-attention block's `norm(x) * w * act(gate)`, served by `fla`), `glu_mlp`, `causal_lm`.
 
     Then the variant parameters: `rms_norm_offset` / `rms_norm_casting_mode` for a Gemma-style `(1 + w)` norm or an fp32 weight multiply, `rms_norm_kernel="native"` to serve an offset-free norm with torch's fused `F.rms_norm` instead of Liger's, `router_aux_loss_in_head` for a head that adds the router aux loss after the projection, `rope=True` only for a full-width `rotate_half` rotary.
 

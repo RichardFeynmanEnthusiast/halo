@@ -58,7 +58,7 @@ The banks take no gradient. Expert adapters take each bank's logical `[E, K, N]`
 
 Attention adapters (the `linear` inside `q_proj`, `k_proj`, `v_proj`, `relative_position_bias` and `o_proj`) train under PEFT; expert adapters train as native grouped adapters ([PEFT](../optimization/peft.md#moe-models--expert-targets-and-full-trained-modules)). On the release both are frozen-bank LoRA. On tiny models `tests/gpu/trainers/lora/test_lora_merged_save_resume.py --family inkling2_text` runs bf16 expert and mixed adapters at ep1 and ep2 through a merged save and an exact resume, and checks that ep2 × cp2 is refused.
 
-Liger covers the weighted RMSNorm (Gemma casting mode) and the cross-entropy; `EPInkling2MoELayer` and `EPInkling2LoopMoELayer` run the softcapped SwiGLU through `GluCombine.softcapped_silu`. The head's softcap and vocab cut are the family's declared head transform (`Inkling2HeadTransform`, `halo/models/head_transform.py`), which SFT's fused head loss (`fused_head_ce_sum`, `halo/model_loading/liger/cross_entropy.py`) and offline GRPO's chunked log-prob sweep apply without materializing the full logits plane.
+Liger covers the weighted RMSNorm (Gemma casting mode), the weightless `Inkling2UnweightedRMSNorm` (torch's fused `F.rms_norm` with no weight) and the cross-entropy; `EPInkling2MoELayer` and `EPInkling2LoopMoELayer` run the softcapped SwiGLU through `GluCombine.softcapped_silu`. The head's softcap and vocab cut are the family's declared head transform (`Inkling2HeadTransform`, `halo/models/head_transform.py`), which SFT's fused head loss (`fused_head_ce_sum`, `halo/model_loading/liger/cross_entropy.py`) and offline GRPO's chunked log-prob sweep apply without materializing the full logits plane.
 
 ### Adapters saved on 1.3.0rc2
 

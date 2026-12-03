@@ -31,10 +31,10 @@ track: "opt-inkling"
 partner_tracks: ["modal"]
 
 # One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
-title: "Fused Triton softcapped-SwiGLU MoE combine and chunked head loss for Inkling 2 SFT"
+title: "Fused softcapped-SwiGLU MoE combine, weightless RMSNorm and chunked head loss for Inkling 2 SFT"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
-description: "Add GluCombine.softcapped_silu in halo/kernels/fused_glu.py and wire EPInkling2MoELayer and EPInkling2LoopMoELayer onto it so packed [gate | up] expert projections fuse Inkling 2's gate and up softcaps in place instead of materializing eager fp32 intermediates. Route CUDA causal-LM SFT forwards on softcapped, vocabulary-cut, or composite heads through Liger's chunked fused_head_ce_sum inside base.forward at lm_head's dtype with logits_to_keep=1 once a microbatch reaches 4096 next-token positions, and skip unlogged per-microbatch logit accuracy and entropy scans when logging_strategy is no."
+description: "Add GluCombine.softcapped_silu in halo/kernels/fused_glu.py and wire EPInkling2MoELayer and EPInkling2LoopMoELayer onto it so packed [gate | up] expert projections fuse Inkling 2's gate and up softcaps in place instead of materializing eager fp32 intermediates. Route CUDA causal-LM SFT forwards on softcapped, vocabulary-cut, or composite heads through Liger's chunked fused_head_ce_sum inside base.forward at lm_head's dtype with logits_to_keep=1 once a microbatch reaches 4096 next-token positions, and skip unlogged per-microbatch logit accuracy and entropy scans when logging_strategy is no. Run the weightless Inkling2UnweightedRMSNorm and Inkling2LoopUnweightedRMSNorm through torch's fused F.rms_norm with no weight, through a new unweighted_rms_norm role of the Liger family spec."
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it

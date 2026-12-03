@@ -4,7 +4,7 @@ A patched module must survive ``torch.save``/``torch.load``; a fused-loss head m
 import functools
 import importlib
 import io
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 
 import pytest
 import torch
@@ -14,6 +14,7 @@ from transformers.models.gemma4.modeling_gemma4 import Gemma4RMSNorm
 from transformers.models.glm4_moe_lite.modeling_glm4_moe_lite import Glm4MoeLiteRMSNorm
 from transformers.models.glm5_next.modeling_glm5_next import Glm5NextTextRMSNormGated
 from transformers.models.gpt_oss.modeling_gpt_oss import GptOssRMSNorm
+from transformers.models.inkling2_loop.modeling_inkling2_loop import Inkling2LoopUnweightedRMSNorm
 from transformers.models.laguna.modeling_laguna import LagunaRMSNorm
 from transformers.models.qwen3_5_moe.modeling_qwen3_5_moe import Qwen3_5MoeMLP
 from transformers.models.qwen3_moe.modeling_qwen3_moe import Qwen3MoeRMSNorm
@@ -26,6 +27,7 @@ from halo.model_loading.liger.fused_modules import (
     apply_fused_modules_to_model,
     fused_gated_rms_norm_forward,
     native_rms_norm_forward,
+    unweighted_rms_norm_forward,
 )
 from tests.common.models import TINY_LAGUNA_CONFIG, TINY_QWEN35_MOE_CONFIG
 
@@ -114,14 +116,21 @@ def test_the_casting_mode_is_observable_in_bf16():
     assert llama_mismatch < gemma_mismatch, (llama_mismatch, gemma_mismatch)
 
 
+def _staged_norms(spec) -> tuple[ModuleType, SimpleNamespace]:
+    """The family's modeling module and a stand-in holding every norm class the spec patches, the applier run on it
+    and transformers' classes untouched."""
+    module = importlib.import_module(spec.modeling_module)
+    names = spec.rms_norm + spec.unweighted_rms_norm + spec.gated_rms_norm
+    staged = SimpleNamespace(__name__=module.__name__, **{name: getattr(module, name) for name in names})
+    apply_fused_modules(staged, spec, {"rms_norm": True})
+    return module, staged
+
+
 @pytest.mark.parametrize(
     "spec", [s for s in LIGER_FAMILY_SPECS if s.rms_norm_kernel == "native"], ids=lambda s: s.model_types[0]
 )
 def test_the_applier_installs_each_familys_casting_mode(spec):
-    """Runs on a stand-in for the modeling module, leaving transformers' classes untouched."""
-    module = importlib.import_module(spec.modeling_module)
-    staged = SimpleNamespace(__name__=module.__name__, **{name: getattr(module, name) for name in spec.rms_norm})
-    apply_fused_modules(staged, spec, {"rms_norm": True})
+    module, staged = _staged_norms(spec)
     other_mode = "llama" if spec.rms_norm_casting_mode == "gemma" else "gemma"
     torch.manual_seed(0)
     x = (torch.randn(64, 96) * 3).to(torch.bfloat16)
@@ -148,6 +157,34 @@ def _spec(model_type: str):
     return next(spec for spec in LIGER_FAMILY_SPECS if model_type in spec.model_types)
 
 
+UNWEIGHTED_SPECS = [s for s in LIGER_FAMILY_SPECS if s.unweighted_rms_norm]
+
+
+@pytest.mark.parametrize("strided", [False, True], ids=["contiguous", "strided"])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16], ids=["fp32", "bf16"])
+@pytest.mark.parametrize("spec", UNWEIGHTED_SPECS, ids=lambda s: s.model_types[0])
+def test_the_installed_unweighted_norm_matches_the_eager_norm(spec, dtype, strided):
+    """Forward and input gradient against the family's eager weightless norm, at an epsilon large enough to matter."""
+    module, staged = _staged_norms(spec)
+    torch.manual_seed(0)
+    for name in spec.unweighted_rms_norm:
+        eager, installed = getattr(module, name)(eps=0.5), getattr(staged, name)(eps=0.5)
+        assert type(installed) is not type(eager) and installed.forward.__func__ is unweighted_rms_norm_forward
+        x = torch.randn(4, 6, 2, 96) * torch.logspace(-2, 0, 96)
+        x = (x.transpose(1, 2) if strided else x).to(dtype)
+        grad = torch.randn(x.shape).to(dtype)
+        x_eager, x_installed = x.clone().requires_grad_(), x.clone().requires_grad_()
+        out_eager, out_installed = eager(x_eager), installed(x_installed)
+        out_eager.backward(grad)
+        out_installed.backward(grad)
+        assert out_installed.dtype == out_eager.dtype == dtype
+        tol = {"rtol": 1e-5, "atol": 1e-6} if dtype == torch.float32 else {"rtol": 1.6e-2, "atol": 1e-2}
+        torch.testing.assert_close(out_installed, out_eager, **tol)
+        torch.testing.assert_close(x_installed.grad, x_eager.grad, **tol)
+        # Anti-vacuity: the module's own epsilon reaches the kernel.
+        assert not torch.allclose(getattr(staged, name)(eps=1e-6)(x).float(), out_eager.float(), **tol)
+
+
 def _plain_state(module: torch.nn.Module) -> dict:
     return {name: value for name, value in vars(module).items() if name != "forward" and not name.startswith("_")}
 
@@ -165,6 +202,13 @@ def _plain_state(module: torch.nn.Module) -> dict:
             None,
         ),
         (
+            "inkling2_loop_text",
+            {"rms_norm": True},
+            lambda: Inkling2LoopUnweightedRMSNorm(eps=1e-6),
+            unweighted_rms_norm_forward,
+            96,
+        ),
+        (
             "qwen3_5_moe_text",
             {"swiglu": True},
             lambda: Qwen3_5MoeMLP(Qwen3_5MoeTextConfig(**TINY_QWEN35_MOE_CONFIG), intermediate_size=64),
@@ -172,7 +216,7 @@ def _plain_state(module: torch.nn.Module) -> dict:
             TINY_QWEN35_MOE_CONFIG["hidden_size"],
         ),
     ],
-    ids=("native_norm", "liger_norm", "gated_norm", "fused_glu_mlp"),
+    ids=("native_norm", "liger_norm", "gated_norm", "unweighted_norm", "fused_glu_mlp"),
 )
 def test_an_instance_patched_module_survives_torch_save_and_load(model_type, flags, build, forward, hidden):
     """A bound method pickles as a name lookup, so ``torch.load`` fails or silently binds the class's forward. Liger
