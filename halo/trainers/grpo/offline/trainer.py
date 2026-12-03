@@ -49,8 +49,9 @@ from halo.model_loading.parallel.frozen_models import place_and_freeze
 from halo.model_loading.parallel.peft_setup import peft_bf16_autocast, prepare_policy_model
 from halo.model_loading.parallel.whole_model import resolve_trainer_model
 from halo.models.introspection.context_window import is_bounded_length
-from halo.runtime.collectives import all_gather_cat
-from halo.runtime.ranks import is_global_main_process
+from halo.models.moe.balancing import iter_balancing_routers
+from halo.runtime.collectives import all_gather_cat, barrier
+from halo.runtime.ranks import get_global_world_size, is_global_main_process
 from halo.trainers.construction.training_args_overrides import keep_all_dataset_columns
 from halo.trainers.distributed_trainer import DistributedTrainerMixin
 from halo.trainers.full_logits_memory import LogitsWidth
@@ -67,6 +68,7 @@ from halo.trainers.grpo.objective.offline_loss import (
 from halo.trainers.grpo.offline.group_rows import tokenize_offline_splits
 from halo.trainers.grpo.offline.group_sampler import GroupedLoaderMixin
 from halo.trainers.grpo.offline.offline_rules import (
+    can_pack_offline_rows,
     forwards_rows_alone,
     reject_encoder_decoder,
     reject_offline_cp_options,
@@ -290,6 +292,9 @@ class OfflineGRPOTrainer(
         self._configure_distributed_modes()
         self._reject_unreproducible_chunked_head()
         self._verify_full_logits_fit(self._loss_logits_width())
+        self._packs_microbatches = self._can_pack_offline_microbatches()
+        if self._packs_microbatches:
+            self._warm_offline_packed_kernels()
         if self._precompute_reference:
             self.train_dataset = self._precompute_reference_logps(self.train_dataset, "training")
             if self.eval_dataset is not None:
@@ -423,7 +428,43 @@ class OfflineGRPOTrainer(
         attention_mask = torch.cat([batch["prompt_attention_mask"], batch["completion_attention_mask"]], dim=1)
         return input_ids, attention_mask, completion_ids.size(1)
 
+    def _can_pack_offline_microbatches(self) -> bool:
+        """Whether train-mode scoring can pack this run's padded rows into one varlen backbone pass per micro-batch."""
+        if self.accelerator.device.type != "cuda" or self._pp_runner is not None:
+            return False
+        unwrapped = self.accelerator.unwrap_model(self.model)
+        if not can_pack_offline_rows(unwrapped, self.parallelism_config, self.args):
+            return False
+        try:
+            self._resolve_output_embedding(unwrapped)
+        except ValueError:
+            return False
+        return True
+
+    def _warm_offline_packed_kernels(self) -> None:
+        """COLLECTIVE above one rank. Warm two packed documents at construction so no rank compiles mid-step."""
+        if not torch.cuda.is_available() or get_global_world_size() <= 1:
+            return
+        keep = 4
+        ids = torch.zeros(2, 2 * keep, dtype=torch.long, device=self.accelerator.device)
+        mask = torch.ones_like(ids)
+        was_training = self.model.training
+        self.model.train()
+        try:
+            logps = self._get_per_token_logps(self.model, ids, mask, keep)
+            logps.sum().backward()
+            self._finish_fsdp2_backward(self.model)
+        finally:
+            self.model.zero_grad(set_to_none=True)
+            self.model.train(was_training)
+            for router in iter_balancing_routers(self.model):
+                router.expert_load_counter = None
+        barrier()
+
     def _get_per_token_logps(self, model, input_ids, attention_mask, logits_to_keep):
+        if self._packs_microbatches and self.model.training:
+            selected_logps, _ = self._chunked_completion_logps(model, input_ids, attention_mask, logits_to_keep)
+            return selected_logps
         if self._scores_full_logits:
             # +1 because the last logit (next-token pred) is excluded below.
             logits = model(

@@ -88,7 +88,7 @@ DeepSeek-V4 and the towers that scale queries by position (Mistral 4, Ministral 
 
 ### Memory: chunked log-probs
 
-The default path materializes `[B, T_completion, vocab]` logits, the memory peak on wide vocabularies with long completions (twice per micro-batch where the reference is scored live). `use_chunked_grpo_logprobs: true` computes the same log-probs from `last_hidden_state` with a vocab-chunked softmax. CP always takes this path, as do the [row-position families](#row-positions). Limits: [Chunked log-probs](../async-grpo/performance.md#chunked-log-probs).
+On CUDA outside CP and PP, where the model and its attention backend isolate packed documents, training forwards flatten each micro-batch's real tokens into one packed varlen pass and score through the chunked head. Evaluation and the run-start reference sweep keep their configured path. Elsewhere the default path materializes `[B, T_completion, vocab]` logits, the memory peak on wide vocabularies with long completions (twice per micro-batch where the reference is scored live). `use_chunked_grpo_logprobs: true` computes the same log-probs from `last_hidden_state` with a vocab-chunked softmax in every mode. CP always takes the chunked path, as do the [row-position families](#row-positions). Limits: [Chunked log-probs](../async-grpo/performance.md#chunked-log-probs).
 
 ### MoE balancing
 

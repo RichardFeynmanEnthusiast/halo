@@ -4,13 +4,21 @@ from collections.abc import Mapping
 
 from datasets import Dataset
 
+from halo.data.collators.collator_rules import reject_multi_document_rows
 from halo.data.collators.offline_grpo import REF_PER_TOKEN_LOGPS_COLUMN
 from halo.model_loading.tokenizer_setup import resolve_tokenizer
+from halo.models.attention.gpt_oss_sinks import has_live_attention_sinks
+from halo.models.attention.selection import (
+    effective_attn_implementation,
+    is_document_isolating_attn_implementation,
+)
 from halo.models.introspection.context_window import is_bounded_length
 from halo.models.moe.family_specs import attention_reads_row_positions
 from halo.runtime.consensus import reject_across_ranks
 from halo.trainers.construction.training_args_overrides import uses_evaluation
 from halo.trainers.grpo.offline.reference import ReferenceMode
+from halo.trainers.grpo.rounds.packed_rules import resolve_dispatch_ceiling
+from halo.trainers.hidden_state_forward import reject_backbone_without_image_inputs
 from halo.trainers.parallelism.pipeline_rules import reject_pp_compute_metrics, reject_pp_peft
 
 
@@ -142,3 +150,36 @@ def reject_unsupported_reference_input(
             "unsharded dataset and let the trainer prepare its checkpointed run-start reference."
         )
     reject_across_ranks(reason, "Validating offline GRPO reference inputs", exc_type=ValueError)
+
+
+def can_pack_offline_rows(model, parallelism_config, args) -> bool:
+    """Whether train-mode offline GRPO forwards can flatten padded rows into one varlen backbone pass per micro-batch."""
+    if parallelism_config is not None and (parallelism_config.is_cp_mode or parallelism_config.is_pp_mode):
+        return False
+    config = getattr(model, "config", None)
+    if config is None or attention_reads_row_positions(config):
+        return False
+    attn_impl = effective_attn_implementation(config)
+    if not is_document_isolating_attn_implementation(attn_impl):
+        return False
+    if has_live_attention_sinks(model) and attn_impl != "flash_attention_4":
+        return False
+    try:
+        reject_backbone_without_image_inputs(model)
+        reject_multi_document_rows(
+            config,
+            "packing",
+            attn_impl=attn_impl,
+            allow_cross_document_linear_attention=False,
+            keeps_packed_rows=False,
+            varlen_rows=True,
+        )
+    except ValueError:
+        return False
+    ceiling = resolve_dispatch_ceiling(parallelism_config) if parallelism_config is not None else None
+    if ceiling is not None:
+        if not (is_bounded_length(args.max_prompt_length) and is_bounded_length(args.max_completion_length)):
+            return False
+        if args.per_device_train_batch_size * (args.max_prompt_length + args.max_completion_length) > ceiling:
+            return False
+    return True
