@@ -19,7 +19,12 @@ from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
 from halo.env import env_positive_float
-from halo.weight_sync.chunking import WEIGHT_SYNC_CHUNK_BYTES, resolve_sync_device, snapshot_to_sync_device
+from halo.weight_sync.chunking import (
+    WEIGHT_SYNC_CHUNK_BYTES,
+    chunk_budget,
+    resolve_sync_device,
+    snapshot_to_sync_device,
+)
 from halo.weight_sync.clients.server_calls import AsyncCall, announced_wait, wait_announced, wait_for_calls
 from halo.weight_sync.staging import ChunkStager, StagedChunk
 from halo.weight_sync.transport.bounded_waits import CHUNK_SYNC_TIMEOUT_S
@@ -665,7 +670,7 @@ class WeightSyncClientBase(UpdateStream, ABC):
             weights,
             device=self.sync_device,
             buffered_bytes=self._buffered_bytes,
-            budget=WEIGHT_SYNC_CHUNK_BYTES,
+            budget=chunk_budget(self.sync_device, WEIGHT_SYNC_CHUNK_BYTES),
             flush=self.flush_chunk,
             owned=owned,
         )

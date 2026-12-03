@@ -1,5 +1,6 @@
 #!/usr/bin/env python
-"""Ownership elision, stream-ordered snapshot events, and pipelined chunk declarations in weight sync."""
+"""Ownership elision, the device-sized chunk budget, stream-ordered snapshot events, and pipelined chunk declarations
+in weight sync."""
 
 from __future__ import annotations
 
@@ -9,6 +10,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+import halo.weight_sync.chunking as chunking_module
 import halo.weight_sync.clients.base as base_module
 from halo.runtime.consensus import DeferredRankFailure
 from halo.trainers.grpo.rollout.weight_push import _HubForwarder
@@ -25,6 +27,24 @@ class _ToyModel(torch.nn.Module):
         self.config = SimpleNamespace(model_type="toy")
         self.live = torch.nn.Parameter(torch.arange(8, dtype=torch.bfloat16).reshape(2, 4))
         self.register_buffer("buf", torch.ones(4, dtype=torch.bfloat16))
+
+
+def test_chunk_budget_rises_on_large_gpus_only(monkeypatch):
+    monkeypatch.setattr(chunking_module, "_BUDGET_PINNED", False)
+    budget = chunking_module.WEIGHT_SYNC_CHUNK_BYTES
+    cuda = torch.device("cuda", 0)
+    assert chunking_module.chunk_budget(None, budget) == budget
+    assert chunking_module.chunk_budget(torch.device("cpu"), 512) == 512
+
+    monkeypatch.setattr(chunking_module, "_device_memory_bytes", lambda index: 80 << 30)
+    assert chunking_module.chunk_budget(cuda, budget) == budget
+
+    monkeypatch.setattr(chunking_module, "_device_memory_bytes", lambda index: 141 << 30)
+    assert chunking_module.chunk_budget(cuda, budget) == chunking_module.LARGE_DEVICE_CHUNK_BYTES
+    assert chunking_module.chunk_budget(cuda, 8 << 30) == 8 << 30
+
+    monkeypatch.setattr(chunking_module, "_BUDGET_PINNED", True)
+    assert chunking_module.chunk_budget(cuda, budget) == budget
 
 
 def test_hub_forwarder_marks_only_fresh_whole_storage_tensors_owned():

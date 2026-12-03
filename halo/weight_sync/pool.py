@@ -10,7 +10,12 @@ from typing import Any
 
 import torch
 
-from halo.weight_sync.chunking import WEIGHT_SYNC_CHUNK_BYTES, resolve_sync_device, snapshot_to_sync_device
+from halo.weight_sync.chunking import (
+    WEIGHT_SYNC_CHUNK_BYTES,
+    chunk_budget,
+    resolve_sync_device,
+    snapshot_to_sync_device,
+)
 from halo.weight_sync.clients.base import WeightSyncClientBase
 from halo.weight_sync.clients.server_calls import map_concurrently
 from halo.weight_sync.group import WeightSyncGroup
@@ -155,7 +160,7 @@ class WeightSyncPool:
             weights,
             device=self._device,
             buffered_bytes=self._buffered_bytes,
-            budget=WEIGHT_SYNC_CHUNK_BYTES,
+            budget=chunk_budget(self._device, WEIGHT_SYNC_CHUNK_BYTES),
             flush=self._flush_chunk_to_every_server,
             owned=owned,
         )

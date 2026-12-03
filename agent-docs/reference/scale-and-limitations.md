@@ -33,7 +33,8 @@ rejected at config time, before any rank math.
 
 **RL weight sync stages one chunk on the forwarding rank's GPU.** For Online GRPO and Async GRPO with Environments the NCCL
 weight-sync client (`halo/weight_sync/`) stages each un-sharded policy weight on the sync GPU and streams it to the engine in
-byte-bounded chunks (`HALO_WEIGHT_SYNC_CHUNK_MB`, 1 GiB), never the model and never host RAM.
+byte-bounded chunks (`HALO_WEIGHT_SYNC_CHUNK_MB`, 1 GiB, or 4 GiB on a sync GPU of 120 GiB or more), never the model and
+never host RAM.
 
 The forwarding rank's peak is the assembled EP layer being sent plus the chunk, the largest tensor's
 snapshot and the engine path's buffers. Each is at least the chunk budget, grown past it only when a

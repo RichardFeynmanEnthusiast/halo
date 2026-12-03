@@ -94,7 +94,8 @@ layerwise-reload phase); N × `/update_weights_from_distributed` inside a `/begi
 `/end_weight_update` session between `/pause_generation` and `/continue_generation` on SGLang. The
 forwarding rank stages one chunk on its sync GPU, not the model (~800 GB at 400B): packed, double-
 buffered buffers on vLLM, typed chunks on SGLang, each the size of its chunk. A chunk is cut before
-`HALO_WEIGHT_SYNC_CHUNK_MB` (1 GiB) is exceeded, and a larger tensor rides alone. A chunk staged in
+`HALO_WEIGHT_SYNC_CHUNK_MB` is exceeded, and a larger tensor rides alone. Unset, the budget is 1 GiB, and 4 GiB on a sync
+GPU of 120 GiB or more (H200, B200, B300), since each vLLM chunk costs one HTTP and engine RPC round trip. A chunk staged in
 pinned host memory instead crosses PCIe twice before the NIC sees it: 19–24 GB/s against 53–80 GB/s
 staged on the device (8× B300 nodes over EFA; the vLLM rate measured on vLLM 0.26.0, the SGLang rate
 measured on SGLang 0.5.17).
@@ -111,7 +112,8 @@ the forwarding GPU. Gathered checkpoint saves keep the all-rank gather.
 The forwarding rank's peak during a sync is the assembled EP layer being sent (about 13 GB at 397B, and
 another 13 GB for the layer issued ahead), any snapshot copies of live parameters, and the engine path's staged buffer.
 Freshly gathered or folded tensors own their storage and skip the snapshot copy. SGLang stages into one arena grown to
-the largest chunk. vLLM packs multi-tensor chunks into two reusable slabs of `HALO_WEIGHT_SYNC_CHUNK_MB`, and a
+the largest chunk. vLLM packs a multi-tensor chunk into one of two reusable slabs, each the size of a chunk, cut into the
+transport's 1 GiB packed buffers. The engine receives those one at a time, so its memory does not grow with the chunk. A
 single-tensor chunk of at least 64 MiB broadcasts straight from its snapshot. Lower `HALO_WEIGHT_SYNC_CHUNK_MB` to bound
 the slab footprint. Staging runs once per chunk and every server's client broadcasts from that read-only buffer in both
 `per_server` and `single_group` (`halo/weight_sync/staging.py`), so staging memory does not grow with server count. A

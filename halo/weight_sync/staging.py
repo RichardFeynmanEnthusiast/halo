@@ -9,7 +9,7 @@ from contextlib import AbstractContextManager, nullcontext
 
 import torch
 
-from halo.weight_sync.chunking import WEIGHT_SYNC_CHUNK_BYTES
+from halo.weight_sync.chunking import WEIGHT_SYNC_CHUNK_BYTES, chunk_budget
 from halo.weight_sync.transport.packed_broadcast import (
     PACKED_BUFFER_BYTES,
     PACKED_NUM_BUFFERS,
@@ -117,7 +117,8 @@ class ChunkStager(ABC):
 
 
 class PackedChunkStager(ChunkStager):
-    """A chunk packed into double-buffered reusable byte slabs on CUDA, so chunk k+1 stages while chunk k broadcasts."""
+    """A chunk packed into one of two reusable byte slabs on CUDA, each holding a whole chunk, so chunk k+1 stages while
+    chunk k broadcasts. The wire buffers are slices of the slab, closed at the transport's packed-buffer boundary."""
 
     def __init__(self) -> None:
         super().__init__()
@@ -158,31 +159,29 @@ class PackedChunkStager(ChunkStager):
             hold_for_stream(tensors[0], self._stream)
             return StagedChunk(tensors, [groups[0][0]], _record_ready(self._stream))
 
+        total = sum(flat.numel() for group in groups for flat in group)
+        slot = self._next_slot
+        self._next_slot = (slot + 1) % PACKED_NUM_BUFFERS
+        for reader in self._slot_readers[slot]:
+            self._stream.wait_event(reader)
+        self._slot_readers[slot].clear()
+        slab = self._slabs[slot]
+        if slab is None or slab.numel() < total:
+            size = max(total, chunk_budget(device, WEIGHT_SYNC_CHUNK_BYTES))
+            slab = allocate_send_buffer(size, device, pool_stream=caller, send_stream=self._stream)
+            self._slabs[slot] = slab
         wire: list[torch.Tensor] = []
-        used_slots: list[int] = []
-        for index, group in enumerate(groups):
-            group_bytes = sum(flat.numel() for flat in group)
-            if index < PACKED_NUM_BUFFERS:
-                slot = self._next_slot
-                self._next_slot = (self._next_slot + 1) % PACKED_NUM_BUFFERS
-                for reader in self._slot_readers[slot]:
-                    self._stream.wait_event(reader)
-                self._slot_readers[slot].clear()
-                slab = self._slabs[slot]
-                if slab is None or slab.numel() < group_bytes:
-                    size = max(group_bytes, WEIGHT_SYNC_CHUNK_BYTES)
-                    slab = allocate_send_buffer(size, device, pool_stream=caller, send_stream=self._stream)
-                    self._slabs[slot] = slab
-                target = slab[:group_bytes]
-                used_slots.append(slot)
-            else:
-                target = allocate_send_buffer(group_bytes, device, pool_stream=caller, send_stream=self._stream)
-            with torch.cuda.stream(self._stream):
+        offset = 0
+        with torch.cuda.stream(self._stream):
+            for group in groups:
+                group_bytes = sum(flat.numel() for flat in group)
+                target = slab[offset : offset + group_bytes]
                 torch.cat(group, dim=0, out=target)
-            wire.append(target)
+                wire.append(target)
+                offset += group_bytes
         for tensor in tensors:
             hold_for_stream(tensor, self._stream)
-        self._active_slots = tuple(used_slots)
+        self._active_slots = (slot,)
         return StagedChunk(tensors, wire, _record_ready(self._stream))
 
     def _drop_buffers(self) -> None:
