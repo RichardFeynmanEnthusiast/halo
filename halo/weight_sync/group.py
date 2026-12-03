@@ -112,6 +112,7 @@ class WeightSyncGroup(UpdateStream):
 
     def abort_weight_update(self) -> None:
         self.drain_param_buffer()
+        self.leader.release_chunk_staging()
         if not self._update_open:
             return
         self._update_open = False
@@ -336,7 +337,10 @@ class WeightSyncGroup(UpdateStream):
         device = self.leader.sync_device
         if device is not None and device.type == "cuda":
             torch.cuda.set_device(device)
-        self.leader.send_chunk(chunk)
+        if self._chunk_snapshot_event is None:
+            self.leader.send_chunk(chunk)
+        else:
+            self.leader.send_chunk(chunk, snapshot_event=self._chunk_snapshot_event)
 
     def _fail_group(self, error: BaseException, declared: list[AsyncCall]) -> NoReturn:
         """Abort the trainer's half, which frees its kernels but not the servers parked in a receive, mark every server

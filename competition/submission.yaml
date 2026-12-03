@@ -31,10 +31,10 @@ track: "opt-gpt-oss"
 partner_tracks: ["modal"]
 
 # One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
-title: ""
+title: "Zero-copy snapshot elision, double-buffered slab staging, and pipelined vLLM chunk declarations"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
-description: ""
+description: "Trainer-side weight sync to vLLM previously copied every freshly gathered EP expert tensor into a new snapshot, allocated a temporary packed buffer per chunk via torch.cat, synchronized the host on every chunk's snapshot event, and blocked the trainer on each chunk's /update_weights HTTP reply before gathering or staging the next chunk. _HubForwarder in halo/trainers/grpo/rollout/weight_push.py now marks freshly materialized tensors that own their storage with owned=True to skip the redundant snapshot copy. PackedChunkStager in halo/weight_sync/staging.py packs multi-tensor chunks into double-buffered reusable device slabs on a dedicated staging stream (passing large single-tensor chunks straight through). UpdateStream and WeightSyncClientBase replace middle-chunk host event synchronizations with CUDA stream waits and pipeline vLLM /update_weights declarations by one chunk so EP expert gather and slab packing overlap with vLLM's NCCL receive and load_weights."
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
@@ -68,13 +68,13 @@ run:
 # and the same data. With a reference row, python scripts/benchmarks/reference/compare.py run measures both,
 # and compare.py report prints the block for this section (README, "Measuring an optimization").
 result:
-  metric: ""        # what you measured, for example "tokens per second per GPU" or "task success"
-  unit: ""
+  metric: "seconds per weight sync"        # what you measured, for example "tokens per second per GPU" or "task success"
+  unit: "seconds"
   baseline: null    # headline number WITHOUT your change (base commit, or the base model)
   value: null       # the same WITH it
   repeats: null     # how many times you measured each side. At least 3.
-  seed: null
-  conditions: ""    # anything else that fixes the measurement: batch size, context length, sampling settings
+  seed: 42
+  conditions: "Reference row gpt-oss-20b-weight-sync-ep2 on 3x H200 (1 vLLM 0.32.0 server GPU + 2 EP=2 trainer GPUs with --attn_implementation=flex_attention), scored with rl_metrics.py --sync."    # anything else that fixes the measurement: batch size, context length, sampling settings
   # Every point you measured, slowdowns included, and every point your category requires. A submission that
   # leaves one out isn't judged. For SFT step time the required points are sequence lengths 1k, 2k, 4k, 8k,
   # 16k and 32k, each at batch size 1 and at the largest batch that fits. Long-context work also needs 64k
@@ -158,8 +158,8 @@ writeup: ""         # address of your writeup on your HuggingFace Space or on Lo
 artifacts: []       # paths with logs, traces or profiles
 agents:
   - {name: "Antigravity", model: "Gemini"}          # coding agents used: - {name: "Claude Code", model: "..."}
-notes: ""           # free form: anything else the judges should know
-limitations: ""     # free form: where it does not help, what it costs, what you did not test
+notes: "Three-repeat 20-step reference measurement pending; single-run verification and exact weight-push parity check passed on 3x H200 against stock halo:vllm-0.32.0."           # free form: anything else the judges should know
+limitations: "Trainer-side only (stock halo:vllm-0.32.0 server unchanged). Chunk 0 stays synchronous so a failed open remains replayable before any weights land on the server. Live dense parameters and slices of multi-expert 3D banks keep their defensive snapshot copy so neither live parameters nor whole expert banks stay pinned across chunks. Multi-node weight sync was not tested."     # free form: where it does not help, what it costs, what you did not test
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.

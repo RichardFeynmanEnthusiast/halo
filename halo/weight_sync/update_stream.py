@@ -100,13 +100,22 @@ class UpdateStream(ABC):
         chunk, held = split_co_loaded(self._param_buffer, self._co_load_groups)
         if not chunk:
             return
-        # Completed before the quiesce, so a sticky CUDA error here leaves the engine serving.
-        self.complete_snapshots()
-        self._open_update()
-        self._transmit_chunk(chunk)
+        if not self._update_open:
+            # Completed before the quiesce, so a sticky CUDA error here leaves the engine serving.
+            self.complete_snapshots()
+            self._open_update()
+            self._chunk_snapshot_event = None
+        else:
+            self._chunk_snapshot_event = self._take_snapshot_event(held)
+        try:
+            self._transmit_chunk(chunk)
+        finally:
+            self._chunk_snapshot_event = None
         # Dropped only once on the wire, as a replayable failed chunk is re-sent by the reconnect path.
         self._param_buffer = held
         self._buffered_bytes = sum(snapshot.nbytes for _, snapshot in held)
+        if self._chunks_sent == 1:
+            self._take_snapshot_event(held)
 
     def finish_weight_update(self) -> None:
         """Send the tail chunk, close the update and resume the engine(s); no-op if nothing was buffered."""
@@ -134,6 +143,15 @@ class UpdateStream(ABC):
         # Non-zero means the engine is partly rewritten.
         self._chunks_sent = 0
         self._snapshot_event: torch.cuda.Event | None = None
+        self._chunk_snapshot_event: torch.cuda.Event | None = None
+
+    def _take_snapshot_event(self, held: list[tuple[str, torch.Tensor]]) -> torch.cuda.Event | None:
+        event, self._snapshot_event = self._snapshot_event, None
+        cuda_held = next((tensor for _, tensor in reversed(held) if tensor.is_cuda), None)
+        if cuda_held is not None:
+            self._snapshot_event = torch.cuda.Event()
+            self._snapshot_event.record(torch.cuda.current_stream(cuda_held.device))
+        return event
 
     def _open_update(self) -> None:
         if self._update_open:

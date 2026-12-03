@@ -64,6 +64,7 @@ class VLLMWeightSyncClient(WeightSyncClientBase):
     GROUP_HOST_ENV = "VLLM_GROUP_HOST"
     REPORTS_INSTANCE_ID = True
     CHUNK_STAGER = PackedChunkStager
+    PIPELINES_CHUNK_DECLARE = True
     PAUSE_ENDPOINT = "/pause"
     # mode=keep resumes in-flight generations under the new weights (the staleness the IS ratio corrects);
     # vLLM's default abort returns each as a fragment with an ordinary stop reason.
@@ -375,6 +376,11 @@ class VLLMWeightSyncClient(WeightSyncClientBase):
 
     def send_staged(self, staged: StagedChunk) -> None:
         broadcast_packed(staged.wire, group=self._transport, streams=self._packed_streams, ready=staged.ready)
+        if self._packed_streams is not None:
+            for index in range(min(len(staged.wire), len(self._packed_streams))):
+                done = torch.cuda.Event()
+                done.record(self._packed_streams[index])
+                staged.add_reader(done)
         logger.debug(f"Streamed {len(staged.wire)} packed buffers to vLLM")
 
     def _fail_chunk(self, error: Exception, declared: AsyncCall) -> NoReturn:

@@ -108,16 +108,14 @@ k+1's gather is issued on a side stream before layer k is forwarded (`HALO_WEIGH
 for strictly in turn), in the same collective order on every rank. Each layer ahead keeps one more assembled layer on
 the forwarding GPU. Gathered checkpoint saves keep the all-rank gather.
 
-The forwarding rank's peak during a sync is the assembled EP layer being sent (about 13 GB for one 397B
-layer, and the same again for the layer issued ahead), plus the snapshot of the chunk being sent and the engine path's
-staged copy of it. Each of the last two is the size of that chunk: SGLang's arena, grown to the largest chunk, or
-vLLM's packed buffers. At 397B with the default one layer ahead that is 12.9 + 12.9 + 8.6 + 8.6 GB, calculated from
-the fused bank's 8.6 GB, and 12.9 GB less at `HALO_WEIGHT_SYNC_GATHER_AHEAD=0`.
-vLLM stages a whole chunk before broadcasting it, so a single server also holds one chunk's packed copy; lower
-`HALO_WEIGHT_SYNC_CHUNK_MB` to bound it. The staging is made once per chunk and every server's client broadcasts
-from that one read-only buffer, in `per_server` and `single_group` alike, so the figure does not grow with the number
-of servers (`halo/weight_sync/staging.py`). A family whose hub split is a reverse converter (Step-3.7) also holds the
-split copies beside the layer.
+The forwarding rank's peak during a sync is the assembled EP layer being sent (about 13 GB at 397B, and
+another 13 GB for the layer issued ahead), any snapshot copies of live parameters, and the engine path's staged buffer.
+Freshly gathered or folded tensors own their storage and skip the snapshot copy. SGLang stages into one arena grown to
+the largest chunk. vLLM packs multi-tensor chunks into two reusable slabs of `HALO_WEIGHT_SYNC_CHUNK_MB`, and a
+single-tensor chunk of at least 64 MiB broadcasts straight from its snapshot. Lower `HALO_WEIGHT_SYNC_CHUNK_MB` to bound
+the slab footprint. Staging runs once per chunk and every server's client broadcasts from that read-only buffer in both
+`per_server` and `single_group` (`halo/weight_sync/staging.py`), so staging memory does not grow with server count. A
+family whose hub split is a reverse converter (Step-3.7) also holds the split copies beside the layer.
 
 With several servers (`rollout_server_configs`) one snapshot per parameter is shared and released once every
 server has it. Under `per_server` each chunk goes to every server on concurrent threads over a group of its own. The

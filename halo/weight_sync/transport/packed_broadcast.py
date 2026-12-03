@@ -36,10 +36,10 @@ def hold_for_stream(tensor: torch.Tensor, stream: torch.cuda.Stream) -> None:
         tensor.record_stream(stream)
 
 
-def pack_tensors(tensors: Sequence[torch.Tensor], buffer_size_bytes: int = PACKED_BUFFER_BYTES) -> list[torch.Tensor]:
-    """``tensors`` concatenated as bytes on the current stream, into buffers that each close once past
-    ``buffer_size_bytes``. ``buffer_size_bytes`` and :data:`PACKED_NUM_BUFFERS` are wire parameters the consumer
-    unpacks with."""
+def split_packed_groups(
+    tensors: Sequence[torch.Tensor], buffer_size_bytes: int = PACKED_BUFFER_BYTES
+) -> list[list[torch.Tensor]]:
+    """Contiguous ``uint8`` 1D views of ``tensors`` grouped into wire buffers closing once past ``buffer_size_bytes``."""
     groups: list[list[torch.Tensor]] = [[]]
     size = 0
     for tensor in tensors:
@@ -49,7 +49,14 @@ def pack_tensors(tensors: Sequence[torch.Tensor], buffer_size_bytes: int = PACKE
         if size > buffer_size_bytes:
             groups.append([])
             size = 0
-    return [torch.cat(group, dim=0) for group in groups if group]
+    return [group for group in groups if group]
+
+
+def pack_tensors(tensors: Sequence[torch.Tensor], buffer_size_bytes: int = PACKED_BUFFER_BYTES) -> list[torch.Tensor]:
+    """``tensors`` concatenated as bytes on the current stream, into buffers that each close once past
+    ``buffer_size_bytes``. ``buffer_size_bytes`` and :data:`PACKED_NUM_BUFFERS` are wire parameters the consumer
+    unpacks with."""
+    return [torch.cat(group, dim=0) for group in split_packed_groups(tensors, buffer_size_bytes)]
 
 
 def broadcast_packed(

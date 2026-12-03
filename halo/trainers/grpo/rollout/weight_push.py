@@ -3,6 +3,8 @@ and the dense shards, and the forwarding rank streams them under hub names, PEFT
 
 from __future__ import annotations
 
+import inspect
+import itertools
 import logging
 from collections import deque
 from collections.abc import Iterable, Iterator
@@ -41,7 +43,7 @@ from halo.models.moe.family_specs import find_moe_family_spec, moe_family_spelli
 from halo.models.peft_adapters import LoraFolds, adapted_tied_embeddings, lora_fold_targets
 from halo.runtime.collectives import collective_side_stream
 from halo.runtime.consensus import DeferredRankFailure, barrier_on_exit
-from halo.runtime.dtensor import materialize_dtensor
+from halo.runtime.dtensor import materialize_dtensor, to_local
 from halo.runtime.ranks import is_global_main_process
 from halo.weight_sync.chunking import WEIGHT_SYNC_CHUNK_BYTES
 from halo.weight_sync.registry import resolve_weight_sync_client
@@ -424,6 +426,11 @@ class _HubForwarder:
         self._model = base_transformers_model(model)
         self._conversions = export_conversions(self._model)
         self._renamings, self._converters = reversed_export_transforms(self._conversions)
+        self._live_storages = frozenset(
+            to_local(t).untyped_storage().data_ptr()
+            for t in itertools.chain((p.data for p in model.parameters()), model.buffers())
+        )
+        self._client_accepts_owned = "owned" in inspect.signature(client.update_named_param).parameters
 
     def send(self, name: str, tensor: torch.Tensor, *, bounded: bool = True) -> None:
         """``bounded=False`` for a tensor the caller keeps alive and flushes itself, whose hold adds no bytes."""
@@ -473,11 +480,23 @@ class _HubForwarder:
     def _emit(self, hub_name: str, tensor: torch.Tensor) -> None:
         """Under block-FP8 rollouts a selected weight goes out as the fp8 values and scales the server stores."""
         if self._fp8_plan is None:
-            self._client.update_named_param(hub_name, tensor)
+            # A freshly materialized tensor owning its whole storage needs no second snapshot copy; a live weight or a
+            # slice of a multi-expert bank is copied so neither live parameters nor bank storage are held past the layer.
+            owned = (
+                tensor.untyped_storage().data_ptr() not in self._live_storages
+                and tensor.untyped_storage().nbytes() == tensor.nbytes
+            )
+            if owned and self._client_accepts_owned:
+                self._client.update_named_param(hub_name, tensor, owned=True)
+            else:
+                self._client.update_named_param(hub_name, tensor)
             return
         for sent_name, sent in self._fp8_plan.expand(hub_name, tensor):
             # A tensor the plan made is nobody else's; one it passed through still aliases the live weight.
-            self._client.update_named_param(sent_name, sent, owned=sent is not tensor)
+            if sent is not tensor and self._client_accepts_owned:
+                self._client.update_named_param(sent_name, sent, owned=True)
+            else:
+                self._client.update_named_param(sent_name, sent)
 
 
 def _send_ep_expert_weights(

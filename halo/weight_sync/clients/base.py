@@ -209,6 +209,8 @@ class WeightSyncClientBase(UpdateStream, ABC):
     LAUNCH_FACTS: Mapping[str, tuple[str, ...]]
     # How this engine's chunks are staged for its broadcast.
     CHUNK_STAGER: type[ChunkStager]
+    # Whether a CUDA chunk past the first returns once queued and settles its declaration ahead of the next chunk.
+    PIPELINES_CHUNK_DECLARE: bool = False
     # Route that flushes the engine's caches of the old weights where its final chunk carries no flag for it.
     CACHE_FLUSH_ENDPOINT: str | None = None
     # What an update interrupted mid-stream leaves the engine holding, quoted in the refusal.
@@ -347,9 +349,15 @@ class WeightSyncClientBase(UpdateStream, ABC):
         """The longest a read of the engine's layout can take."""
         return HTTP_PROBE_TIMEOUT_S
 
-    def send_chunk(self, chunk: list[tuple[str, torch.Tensor]]) -> None:
+    def send_chunk(
+        self,
+        chunk: list[tuple[str, torch.Tensor]],
+        *,
+        snapshot_event: torch.cuda.Event | None = None,
+    ) -> None:
         """Stage ``chunk``, unless a client sharing the stager already did, and queue it."""
-        self.send_staged(self._stager.stage(chunk))
+        event = self._chunk_snapshot_event if snapshot_event is None else snapshot_event
+        self.send_staged(self._stager.stage(chunk, snapshot_event=event))
 
     def share_stager(self, stager: ChunkStager) -> None:
         """Stage through ``stager``, which several clients of one pool share and whose owner releases."""
@@ -667,6 +675,9 @@ class WeightSyncClientBase(UpdateStream, ABC):
         """Close an update the sync opened but cannot finish and drop the buffer; never raises. Once a chunk went
         out there is no state to return to, so the engine stays paused (:meth:`_mark_unusable`)."""
         self.drain_param_buffer()
+        if self._pending_declare is not None:
+            pending, self._pending_declare = self._pending_declare, None
+            wait_announced(pending, self.base_url, "its in-flight weight update", CLEANUP_TIMEOUT_S)
         self.release_chunk_staging()
         if not self._update_open:
             return
@@ -713,6 +724,10 @@ class WeightSyncClientBase(UpdateStream, ABC):
     def _start_collective_rpc(self, path: str, *, timeout: float, json: dict) -> AsyncCall:
         """A single-shot POST on a background thread, for a route answered once the engine's collective returned."""
         return AsyncCall(name=path, fn=lambda: self.request("POST", path, retry=False, timeout=timeout, json=json))
+
+    def _reset_buffer_state(self) -> None:
+        super()._reset_buffer_state()
+        self._pending_declare: AsyncCall | None = None
 
     def _start_engine_update(self) -> None:
         # Before the pause and the session, which unload a restarted engine's model: its first chunk would find no group.
@@ -836,12 +851,33 @@ class WeightSyncClientBase(UpdateStream, ABC):
     def _broadcast_chunk(self, chunk: list[tuple[str, torch.Tensor]], final: bool) -> None:
         """Declare and broadcast one chunk, returning once the engine has it; ``final`` marks the last."""
         self.prepare_chunk_send(chunk)
+        if self._pending_declare is not None:
+            try:
+                self._stager.stage(chunk, snapshot_event=self._chunk_snapshot_event)
+            finally:
+                self._settle_pending_declare()
         declared = self.declare_chunk(chunk, final)
         try:
             self.send_chunk(chunk)
-            declared.wait(timeout=CHUNK_SYNC_TIMEOUT_S)
+            if self._uses_pipelined_declare(chunk, final):
+                self._pending_declare = declared
+            else:
+                declared.wait(timeout=CHUNK_SYNC_TIMEOUT_S)
         except Exception as e:
             self._fail_chunk(e, declared)
+
+    def _uses_pipelined_declare(self, chunk: list[tuple[str, torch.Tensor]], final: bool) -> bool:
+        return self.PIPELINES_CHUNK_DECLARE and not final and self._chunks_sent > 0 and chunk[0][1].is_cuda
+
+    def _settle_pending_declare(self) -> None:
+        if self._pending_declare is None:
+            return
+        pending, self._pending_declare = self._pending_declare, None
+        try:
+            pending.wait(timeout=CHUNK_SYNC_TIMEOUT_S)
+        except Exception as e:
+            self._mark_unusable()
+            self._fail_chunk(e, pending)
 
     def _raise_if_server_failed(self, error: Exception, server_call: AsyncCall, hint: str = "") -> None:
         """Raise ``error`` naming the server's own failure, which sits on an unjoined thread, when it recorded one."""
@@ -916,6 +952,7 @@ class WeightSyncClientBase(UpdateStream, ABC):
         """Send ``tail`` and close the update; the resume follows."""
         try:
             self._transmit_chunk(tail, final=True)
+            self._settle_pending_declare()
             self.release_send_buffers()
             self.end_engine_update(flushed=bool(tail))
         finally:
