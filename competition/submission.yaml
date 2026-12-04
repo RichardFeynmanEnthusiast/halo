@@ -68,18 +68,24 @@ run:
 # and the same data. With a reference row, python scripts/benchmarks/reference/compare.py run measures both,
 # and compare.py report prints the block for this section (README, "Measuring an optimization").
 result:
-  metric: ""        # what you measured, for example "tokens per second per GPU" or "task success"
-  unit: ""
-  baseline: null    # headline number WITHOUT your change (base commit, or the base model)
-  value: null       # the same WITH it
-  repeats: null     # how many times you measured each side. At least 3.
+  metric: text-tokens per second over the whole pinned text sample, on 16 pinned CPUs
+  unit: text-tokens/s
+  repeats: 3
+  baseline: 3476515.9
+  value: 5123846.3
   seed: null
-  conditions: ""    # anything else that fixes the measurement: batch size, context length, sampling settings
-  # Every point you measured, slowdowns included, and every point your category requires. A submission that
-  # leaves one out isn't judged. For SFT step time the required points are sequence lengths 1k, 2k, 4k, 8k,
-  # 16k and 32k, each at batch size 1 and at the largest batch that fits. Long-context work also needs 64k
-  # and 128k.
-  points: []        # - {label: "seq 4k, batch 1", baseline: 41200, value: 48900}
+  conditions: 'reference row mistral-small-4-tokenization-cpu16 (scripts/benchmarks/reference/rows.yaml), CPU only, 16 map
+    workers on CPUs 0-15, a cold run of the whole sample per launch, one discarded warm-up launch per side, 3 interleaved
+    repeats per side, base db5cca3f2f529557a50dc9c76d116469dfbbdb32, gain 1.4738 (+47.38%): the geometric mean of the speedups
+    of the 1 points both sides fit, a point within noise counted as 1.0 (none). Not measured: none. Checks passed on every
+    repeat: inputs, batch_digests, cold_launches, whole_launch. Seconds from launch to exit, the median base/head and the
+    head''s warm-up launch: whole sample 59.2/46.7, 47.2. Seconds the head''s median saves in the clock and from launch to
+    exit: whole sample 9.7/12.5. The head''s warm-up launch in the clock over its measured median: whole sample 0.98. CPU
+    seconds in the clock per pinned CPU and second, the median base/head: whole sample 0.70/0.79 by process tree, -/- by cgroup.'
+  points:
+  - label: whole sample
+    baseline: 3476515.9
+    value: 5123846.3
 
 # ------------------------------------------------------------------------------------------------------------
 # 4. Optimization tracks                                                                         (opt-* only)
@@ -155,13 +161,21 @@ writeup: ""         # address of your writeup on your HuggingFace Space or on Lo
                     # are out. Cover: what you did and why, method, results, how to
                     # reproduce, third-party materials, your team lead (Team lead: @your-github-handle), and
                     # a "Platforms used" section.
-artifacts: []       # paths with logs, traces or profiles
+artifacts:
+  - "competition/artifacts/mistral-small-4-tokenization-cpu16/result.json"
+  - "competition/artifacts/mistral-small-4-tokenization-cpu16/compare_run.log"
 agents: [{name: "Codex", model: "GPT-6"}]
-notes: ""           # free form: anything else the judges should know
-limitations: "The batched path covers offline raw text with an HF fast tokenizer and holds the tokenized split in RAM."
+notes: >-
+  Measured clean commit 57ca7d504d3ced5c86ff02da5c8b3d16f647d0fe on a Modal CPU worker.
+  Across the timed repeats, the base ranged from 3410743.0542791756 to 3498668.2624115245 text-tokens/s
+  and the head ranged from 5116105.418326273 to 5255220.064017787 text-tokens/s.
+  The row's relative noise margin was 0.05058237090799181.
+limitations: "The worker path covers offline raw text with the standard HF fast tokenizer call. Arrow streams use the system temporary directory when shared memory is insufficient."
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.
 extra:
   model: "mistralai/Mistral-Small-4-119B-2603"
   reference_row: "mistral-small-4-tokenization-cpu16"
+  sample_rows: "100000"
+  sample_tokens: "104641091"
