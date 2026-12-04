@@ -2,6 +2,8 @@
 
 import functools
 import logging
+import os
+import uuid
 from collections.abc import Callable
 from typing import Any
 
@@ -10,7 +12,8 @@ from datasets import Dataset, Features
 from jinja2 import TemplateError
 from PIL import UnidentifiedImageError
 from PIL.Image import DecompressionBombError
-from transformers import AutoConfig, PreTrainedTokenizer
+from tokenizers import Tokenizer
+from transformers import AutoConfig, PreTrainedTokenizer, PreTrainedTokenizerFast
 
 from halo.data.completion_spans import (
     PACKED_SPAN_POLICY,
@@ -21,11 +24,18 @@ from halo.data.completion_spans import (
     resolve_span_bounds,
 )
 from halo.data.conversation import TEMPLATE_COLUMN_KNOBS, reject_unsupported_media_parts, resolve_json_value
-from halo.data.pipeline.coordinated_map import coordinated_filter, coordinated_map, resolve_map_num_proc
+from halo.data.pipeline.coordinated_map import (
+    coordinated_filter,
+    coordinated_map,
+    dataset_num_proc_override,
+    resolve_map_num_proc,
+)
 from halo.data.pipeline.rejected_rows import is_valid_example, report_rejected_rows
 from halo.data.pipeline.text_rows import build_chat_row_processor, build_text_row_processor, text_render_kwargs
+from halo.data.pipeline.text_tokenizer_worker import TEXT_TOKEN_SCHEMA
 from halo.data.pipeline.vlm_rows import build_vlm_history
 from halo.data.preprocessed.metadata import PreprocessingConfig
+from halo.data.preprocessed.text_tokenization import build_tokenized_text_table
 from halo.data.turn_markers import resolve_eos_token_ids, tokenize_response_template
 from halo.data.vlm_render import (
     VLM_GRID_COLUMNS,
@@ -34,6 +44,7 @@ from halo.data.vlm_render import (
     resolve_image_token_ids,
     run_vlm_processor,
 )
+from halo.hardware import available_cpu_count
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.model_loading.model_preparation import find_generation_config
 from halo.model_loading.tokenizer_backend import install_processor_backend, resolve_tokenizer_backend
@@ -59,6 +70,11 @@ _VLM_ROW_DATA_ERRORS = (
 
 # Rows the fully-masked-labels refusal probes at each end of a baked split.
 _LABEL_PROBE_ROWS = 64
+
+_TEXT_REJECTION_CAUSE = (
+    "a wrong field name (check conversation_field / text_field) or an "
+    "assistant_message_template that does not match the rendered assistant turn"
+)
 
 
 def _completion_only_labels(
@@ -103,6 +119,27 @@ def resolve_label_eos_token_ids(config: PreprocessingConfig, tokenizer: PreTrain
     return resolve_eos_token_ids(tokenizer, hf_config, generation_config)
 
 
+def _report_tokenization_rejections(
+    original_len: int,
+    filtered_len: int,
+    config: PreprocessingConfig,
+    split_name: str,
+    *,
+    stage: str,
+    cause: str,
+    context: str,
+) -> None:
+    """Refuses a split that lost every row: a config error, and ``cause`` names the ones that apply to ``stage``."""
+    if original_len > 0 and filtered_len == 0:
+        raise ValueError(
+            f"Every example in the '{split_name}' split was dropped during {stage} "
+            f"({original_len} → 0). The usual cause is {cause}, not max_length={config.max_length}. "
+            f"Inspect one raw example against the config."
+        )
+
+    report_rejected_rows(original_len, filtered_len, context)
+
+
 def _drop_rejected_rows(
     tokenized: Dataset,
     config: PreprocessingConfig,
@@ -112,7 +149,6 @@ def _drop_rejected_rows(
     cause: str,
     context: str,
 ) -> Dataset:
-    """Refuses a split that lost every row: a config error, and ``cause`` names the ones that apply to ``stage``."""
     original_len = len(tokenized)
     tokenized = coordinated_filter(
         tokenized,
@@ -120,17 +156,61 @@ def _drop_rejected_rows(
         desc=f"filtering {split_name}",
         num_proc=resolve_map_num_proc(config.num_proc),
     )
-    filtered_len = len(tokenized)
-
-    if original_len > 0 and filtered_len == 0:
-        raise ValueError(
-            f"Every example in the '{split_name}' split was dropped during {stage} "
-            f"({original_len} → 0). The usual cause is {cause}, not max_length={config.max_length}. "
-            f"Inspect one raw example against the config."
-        )
-
-    report_rejected_rows(original_len, filtered_len, context)
+    _report_tokenization_rejections(
+        original_len, len(tokenized), config, split_name, stage=stage, cause=cause, context=context
+    )
     return tokenized
+
+
+def _supports_text_workers(tokenizer: PreTrainedTokenizer) -> bool:
+    """Only bypass the Python wrapper when it delegates unmodified to the Rust backend."""
+    cls = type(tokenizer)
+    return (
+        hasattr(os, "posix_spawn")
+        and issubclass(cls, PreTrainedTokenizerFast)
+        and tokenizer.is_fast
+        and isinstance(tokenizer.backend_tokenizer, Tokenizer)
+        and all(
+            getattr(cls, method, None) is getattr(PreTrainedTokenizerFast, method, None)
+            for method in (
+                "__call__",
+                "_get_padding_truncation_strategies",
+                "_switch_to_input_mode",
+                "_encode_plus",
+                "_convert_encoding",
+                "set_truncation_and_padding",
+            )
+        )
+    )
+
+
+def _tokenize_text_in_memory(
+    dataset: Dataset, tokenizer: PreTrainedTokenizer, config: PreprocessingConfig, split_name: str
+) -> Dataset:
+    """Encode and filter raw text in order, with the same Arrow types as the dataset map writer."""
+    source = dataset.select_columns([config.text_field]).with_format("arrow")[:]
+    workers = config.num_proc or dataset_num_proc_override() or resolve_map_num_proc(None)
+    eos_id = tokenizer.eos_token_id if config.append_eos else None
+    cap = None if config.pack_sequences else config.max_length - int(eos_id is not None)
+    table = build_tokenized_text_table(
+        source[config.text_field],
+        tokenizer.backend_tokenizer,
+        workers=max(1, min(workers, available_cpu_count())),
+        cap=cap,
+        eos_id=eos_id,
+        split_special_tokens=tokenizer.split_special_tokens,
+    )
+    _report_tokenization_rejections(
+        len(dataset),
+        table.num_rows,
+        config,
+        split_name,
+        stage="tokenization",
+        cause=_TEXT_REJECTION_CAUSE,
+        context=f"tokenization of '{split_name}' (rows over max_length={config.max_length})",
+    )
+    # The bake never reuses this intermediate. A unique fingerprint avoids reserializing the token buffers.
+    return Dataset(table, split=dataset.split, fingerprint=uuid.uuid4().hex)
 
 
 def _reject_fully_masked_labels(tokenized: Dataset, split_name: str) -> None:
@@ -231,25 +311,33 @@ def tokenize_dataset(
         eos_token_ids = resolve_label_eos_token_ids(config, tokenizer)
 
     logger.info(f"Tokenizing {split_name} split ({len(dataset)} examples)...")
-    tokenized = coordinated_map(
-        dataset,
-        _row_processor(config, tokenizer, eos_token_ids),
-        desc=f"tokenizing {split_name}",
-        num_proc=resolve_map_num_proc(config.num_proc),
-        # Every source column goes, as at runtime: a source `labels` column would otherwise be baked as targets.
-        remove_columns=list(dataset.column_names),
-    )
-    tokenized = _drop_rejected_rows(
-        tokenized,
-        config,
-        split_name,
-        stage="tokenization",
-        cause=(
-            "a wrong field name (check conversation_field / text_field) or an "
-            "assistant_message_template that does not match the rendered assistant turn"
-        ),
-        context=f"tokenization of '{split_name}' (rows over max_length={config.max_length})",
-    )
+    if (
+        config.mode == "text"
+        and config.tokenizer_backend == "hf"
+        and _supports_text_workers(tokenizer)
+        and len(dataset)
+        and dataset.format["type"] is None
+        and config.text_field in dataset.column_names
+        and not set(TEXT_TOKEN_SCHEMA.names).intersection(dataset.column_names)
+    ):
+        tokenized = _tokenize_text_in_memory(dataset, tokenizer, config, split_name)
+    else:
+        tokenized = coordinated_map(
+            dataset,
+            _row_processor(config, tokenizer, eos_token_ids),
+            desc=f"tokenizing {split_name}",
+            num_proc=resolve_map_num_proc(config.num_proc),
+            # Every source column goes, as at runtime: a source `labels` column would otherwise be baked as targets.
+            remove_columns=list(dataset.column_names),
+        )
+        tokenized = _drop_rejected_rows(
+            tokenized,
+            config,
+            split_name,
+            stage="tokenization",
+            cause=_TEXT_REJECTION_CAUSE,
+            context=f"tokenization of '{split_name}' (rows over max_length={config.max_length})",
+        )
     tokenized = _bake_labels(tokenized, tokenizer, config, split_name, eos_token_ids)
     _reject_fully_masked_labels(tokenized, split_name)
     return tokenized

@@ -1,13 +1,14 @@
 #!/usr/bin/env python
 import ast
 import inspect
+from unittest.mock import patch
 
 import pytest
 from datasets import Dataset, DatasetDict
 from tokenizers import Tokenizer
 from tokenizers.models import WordLevel
 from tokenizers.processors import TemplateProcessing
-from transformers import ProcessorMixin
+from transformers import PreTrainedTokenizerFast, ProcessorMixin
 
 from halo.data.chat_render import render_conversation, tokenize_rendered
 from halo.data.collators.self_distill import (
@@ -366,6 +367,22 @@ def test_tokenizer_content_sig_still_separates_different_vocabs():
     templated = _backend(dict(shared))
     templated.post_processor = TemplateProcessing(single="a $A", special_tokens=[("a", 1)])
     assert _tokenizer_content_sig(_Fast(templated)) != same, "a post-processor change must key a different cache"
+
+
+def test_fast_tokenizer_signature_reuses_parsed_state_until_a_backend_edit():
+    backend = Tokenizer(WordLevel(vocab={"[UNK]": 0, "a": 1}, unk_token="[UNK]"))
+    tokenizer = PreTrainedTokenizerFast(tokenizer_object=backend, unk_token="[UNK]")
+    with patch.object(map_cache_key, "json", wraps=map_cache_key.json) as json:
+        original = _tokenizer_content_sig(tokenizer)
+        assert original
+        assert _tokenizer_content_sig(tokenizer) == original
+        assert json.loads.call_count == 1
+
+        tokenizer.backend_tokenizer.post_processor = TemplateProcessing(single="a $A", special_tokens=[("a", 1)])
+        changed = _tokenizer_content_sig(tokenizer)
+        assert changed and changed != original
+        assert _tokenizer_content_sig(tokenizer) == changed
+        assert json.loads.call_count == 2
 
 
 def test_kwargs_scalar_lists_distinct():

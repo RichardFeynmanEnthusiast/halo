@@ -2,6 +2,7 @@
 rank-stable identity and the render-library versions. The source fold follows bare-name globals only, so a helper
 reached as an attribute or a method drops out of the key and editing it would serve stale rows."""
 
+import contextlib
 import functools
 import hashlib
 import importlib.metadata
@@ -9,6 +10,7 @@ import inspect
 import json
 import logging
 import types
+import weakref
 from collections.abc import Callable
 from typing import Any
 
@@ -38,6 +40,8 @@ _MUTABLE_BACKEND_STATE_KEYS = ("padding", "truncation")
 _unfingerprintable_warned: set[tuple[str, str]] = set()
 
 _content_sig_failed_warned: set[str] = set()
+
+_tokenizer_content_sigs: weakref.WeakKeyDictionary[Any, tuple[bytes, str]] = weakref.WeakKeyDictionary()
 
 
 def _code_names(code: types.CodeType) -> list[str]:
@@ -78,6 +82,26 @@ def _template_sig(chat_template: Any) -> str | None:
     return None
 
 
+def _fast_tokenizer_content_sig(tokenizer: Any, backend: Any) -> str:
+    raw = backend.to_str()
+    # A backend can be edited in place without changing its vocabulary size.
+    raw_digest = hashlib.sha256(raw.encode()).digest()
+    try:
+        cached = _tokenizer_content_sigs.get(tokenizer)
+    except TypeError:  # Some remote-code tokenizers are unhashable or cannot be weakly referenced.
+        cached = None
+    if cached is not None and cached[0] == raw_digest:
+        return cached[1]
+
+    state = json.loads(raw)
+    for key in _MUTABLE_BACKEND_STATE_KEYS:
+        state.pop(key, None)
+    signature = hashlib.md5(json.dumps(state, sort_keys=True).encode()).hexdigest()[:16]
+    with contextlib.suppress(TypeError):
+        _tokenizer_content_sigs[tokenizer] = (raw_digest, signature)
+    return signature
+
+
 def _tokenizer_content_sig(val: Any) -> str | None:
     """Content hash of what a tokenizer does to text: its fast backend's state minus the per-call keys, else its
     vocab. ``None`` when neither is readable, warned once per type when reading raised: the ``name_or_path``
@@ -85,10 +109,7 @@ def _tokenizer_content_sig(val: Any) -> str | None:
     try:
         backend = getattr(val, "backend_tokenizer", None)
         if backend is not None:
-            state = json.loads(backend.to_str())
-            for key in _MUTABLE_BACKEND_STATE_KEYS:
-                state.pop(key, None)
-            return hashlib.md5(json.dumps(state, sort_keys=True).encode()).hexdigest()[:16]
+            return _fast_tokenizer_content_sig(val, backend)
         get_vocab = getattr(val, "get_vocab", None)
         if callable(get_vocab):
             return hashlib.md5(json.dumps(sorted(get_vocab().items())).encode()).hexdigest()[:16]

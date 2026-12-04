@@ -5,7 +5,7 @@
 Only SFT (text and VLM) supports offline pre-processing. DPO, SMPO, GRPO, and Classification use
 different data formats and tokenize during training. The script runs as a single process: launch it with
 plain `python`, since a `torchrun` or `accelerate` launch of several processes exits before the input loads.
-`--num_proc` sets HF `map` workers, not ranks. Its flags are the
+`--num_proc` sets the CPU worker budget. Its flags are the
 `PreprocessingConfig` fields (`halo/data/preprocessed/metadata.py`) plus the tool's own
 `PrepareDatasetArguments`, spelled like the training YAML keys; a YAML file of them works as the first
 argument, with `--key=value` overrides after it.
@@ -186,7 +186,7 @@ artifact would carry `is_vlm: true` over rows holding no pixels, which training 
 | `--images_field` | `None` | (`--is_vlm`) column holding the row's image(s) for datasets that keep them outside the conversation; merged into the messages like the runtime path. An image column named by nothing is refused |
 | `--min_pixels` / `--max_pixels` | `None` | VLM image pixel bounds; refused without `--is_vlm` and on a processor that does not resize by pixel count (Gemma 4) |
 | `--num_shards` | `1` | `1` writes an unsharded dataset that trains at any data-parallel size. Above `1` see [Sharded loading](#sharded-loading) |
-| `--num_proc` | `HALO_DATASET_NUM_PROC` | Processes for dataset map. With neither set, every CPU the process may use but two, since the tool runs alone ([`HALO_DATASET_NUM_PROC`](../reference/configuration-reference.md#environment-variables)) |
+| `--num_proc` | `HALO_DATASET_NUM_PROC` | CPU workers. With neither set, every CPU the process may use but two, since the tool runs alone ([`HALO_DATASET_NUM_PROC`](../reference/configuration-reference.md#environment-variables)) |
 | `--tokenizer_backend` | `hf` | `hf` = the model's tokenizer; `gigatoken` = Rust bulk encoder (see above) |
 | `--test_size` | `None` | Test split fraction (e.g. `0.01`), cut from `train` at a fixed seed; the split's index files go to `HF_DATASETS_CACHE`, so a read-only input works. Refused when the input already carries a `test`/`validation` split — point `--input` at the train split alone. Without it (and without a `test` or `validation` split in the input) the output is train-only: an unsharded one trains with the first 100 train rows warned in as a placeholder test split, and `--num_shards` above `1` is refused before tokenization, since training rejects a sharded dataset with no test split |
 | `--pad_token` / `--eos_token` / `--bos_token` | `None` | Override pad / EOS / BOS token. Recorded in `metadata.json` and re-checked at training time |
@@ -265,9 +265,15 @@ A second run to an output exits before the input loads while another bakes it wi
 (the lock sits beside the scratch directory). Bakes of one output from hosts with different caches are not
 serialized.
 
-Each tokenize, filter, label and pack step writes a full copy of the corpus. The tool writes them to a
-scratch directory under `HF_DATASETS_CACHE`, removed when the bake ends, so peak disk there is those
-copies, plus the baked dataset for an S3 or Hub output. The directory is named after `--output`, so a rerun to the same
+A single local Parquet file loads directly into memory. Offline raw text using the standard Hugging Face fast
+tokenizer call is split into consecutive shards by text byte length. Each worker loads the same Rust tokenizer
+snapshot and writes token IDs and masks to an Arrow stream. The parent memory-maps the streams in input order.
+The worker count follows `--num_proc` or its `HALO_DATASET_NUM_PROC` default, capped at the CPUs available to the
+process. The streams use `/dev/shm` when it has space for the projected data and otherwise use the system temporary
+directory. Their files are unlinked after the parent maps them.
+
+Map-based tokenize, filter, label and pack steps write to a scratch directory under `HF_DATASETS_CACHE`.
+The tool deletes it at the end of the bake. The directory is named after `--output`, so a rerun to the same
 output first removes the copies a killed bake left there. Completion-only labels are stored at the integer
 width of `input_ids` (`int32`).
 

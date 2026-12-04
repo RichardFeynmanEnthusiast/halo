@@ -213,7 +213,16 @@ def _cached_map_or_filter(
             f"op's own num_proc parameter."
         )
     reject_self_capturing_fn(fn, num_proc, operation_name)
-    cache_file_name = map_cache_file_name(operation, fn, dataset, desc, op_kwargs, cache_key_extras=cache_key_extras)
+    if _scratch_cache_dir is not None:
+        scratch_id = uuid.uuid4().hex
+        cache_file_name = f"cache-{scratch_id}.arrow"
+        # Datasets otherwise pickles the callable to compute a fingerprint for a disposable map.
+        if isinstance(dataset, Dataset) and op_kwargs.get("new_fingerprint") is None:
+            op_kwargs["new_fingerprint"] = scratch_id
+    else:
+        cache_file_name = map_cache_file_name(
+            operation, fn, dataset, desc, op_kwargs, cache_key_extras=cache_key_extras
+        )
     # Wrapped after the naming, which reads the bare callable's source and closure. A coroutine function stays bare:
     # datasets' map and filter pick their async path off the callable they are handed.
     if _maps_in_workers(num_proc) and not inspect.iscoroutinefunction(fn):
@@ -309,7 +318,7 @@ def coordinated_dataset_operation(
         num_proc = max(1, num_proc // get_local_world_size())
     # None, not 1: HF still spawns a subprocess at num_proc=1.
     effective_num_proc = num_proc if _maps_in_workers(num_proc) else None
-    operation_kwargs = {"num_proc": effective_num_proc, "load_from_cache_file": True}
+    operation_kwargs = {"num_proc": effective_num_proc, "load_from_cache_file": _scratch_cache_dir is None}
 
     if isinstance(dataset, DatasetDict):
         split_cache_names = {split: cache_file_name.replace(".arrow", f"_{split}.arrow") for split in dataset}

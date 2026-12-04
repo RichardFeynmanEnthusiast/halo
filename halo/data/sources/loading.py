@@ -4,8 +4,11 @@ import hashlib
 import os
 import pickle
 from collections.abc import Mapping
+from glob import has_magic
 
-from datasets import Dataset, DatasetDict, concatenate_datasets, load_dataset, load_from_disk
+import pyarrow as pa
+import pyarrow.parquet as pq
+from datasets import Dataset, DatasetDict, Split, concatenate_datasets, load_dataset, load_from_disk
 
 from halo.data.pipeline.coordinated_map import datasets_cache_dir, run_load_rank_first
 from halo.data.pipeline.map_cache_key import stamp_cache_key
@@ -58,8 +61,18 @@ _DEFAULT_DATA_SEED = 42
 _UNDECLARED = object()
 
 
-def load_dataset_from_source(path: str) -> Dataset | DatasetDict:
-    """S3 URI, Hub (``id:config`` suffix) or local path, auto-detected."""
+def _load_local_parquet(path: str) -> DatasetDict:
+    """Read one local file into memory with a content-derived dataset fingerprint."""
+    with pa.memory_map(path) as source:
+        # Hash the mapped Parquet bytes so Dataset need not serialize the decoded Arrow table.
+        fingerprint = hashlib.sha256(source.read_buffer()).hexdigest()
+        source.seek(0)
+        table = pq.read_table(source, memory_map=True)
+    return DatasetDict({"train": Dataset(table, split=Split.TRAIN, fingerprint=fingerprint)})
+
+
+def load_dataset_from_source(path: str, *, keep_local_parquet_in_memory: bool = False) -> Dataset | DatasetDict:
+    """Load an S3 URI, Hub id or local path, optionally bypassing the Arrow cache for a single local Parquet file."""
     source_type, _bucket, key = parse_dataset_source(path)
 
     if source_type == "s3":
@@ -90,6 +103,15 @@ def load_dataset_from_source(path: str) -> Dataset | DatasetDict:
         if is_global_main_process():
             logger.info(f"Loading dataset from local {'file' if builder else 'path'}: {key}")
         try:
+            if (
+                keep_local_parquet_in_memory
+                and builder == "parquet"
+                and not has_magic(key)
+                and "::" not in key
+                and "://" not in key
+                and os.path.isfile(key)
+            ):
+                return _load_local_parquet(key)
             if builder is not None:
                 return load_dataset(builder, data_files=key, keep_in_memory=False)
             return load_from_disk(key, keep_in_memory=False)

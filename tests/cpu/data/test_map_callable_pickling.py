@@ -12,7 +12,7 @@ from accelerate import PartialState
 from datasets import Dataset, DatasetDict
 
 import halo.data.pipeline.coordinated_map as coordination
-from halo.data.pipeline.coordinated_map import coordinated_filter, coordinated_map
+from halo.data.pipeline.coordinated_map import coordinated_filter, coordinated_map, scratch_dataset_maps
 from halo.data.pipeline.map_cache_key import CACHE_KEY_ATTR, map_cache_file_name
 from tests.common.gloo import run_gloo_ranks
 
@@ -90,6 +90,31 @@ def test_a_map_pickles_its_state_once_whatever_the_worker_count(num_proc):
     )
     assert mapped["y"] == [3 * x + x for x in _ROWS["x"]]
     assert _CountedState.pickles == 1
+
+
+def test_scratch_maps_run_without_fingerprinting_the_callable(monkeypatch, tmp_path):
+    def unexpected_content_hash(*args, **kwargs):
+        pytest.fail("a disposable map computed a persistent cache key")
+
+    monkeypatch.setattr(coordination, "map_cache_file_name", unexpected_content_hash)
+    scratch = tmp_path / "maps"
+    with scratch_dataset_maps(str(scratch)):
+        results = [
+            coordinated_map(
+                _ROWS,
+                _scaled,
+                num_proc=1,
+                batched=True,
+                with_indices=True,
+                fn_kwargs={"state": _CountedState(3)},
+            )
+            for _ in range(2)
+        ]
+        assert all(result["y"] == [4 * x for x in _ROWS["x"]] for result in results)
+        assert all(os.path.dirname(result.cache_files[0]["filename"]) == str(scratch) for result in results)
+        assert results[0].cache_files != results[1].cache_files
+        assert _CountedState.pickles == 0
+    assert not scratch.exists()
 
 
 def test_every_split_of_a_dataset_dict_shares_the_one_pickle():

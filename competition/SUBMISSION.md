@@ -5,27 +5,28 @@ update this file in the same commit as the manifest, and state no number here th
 
 ## Track
 
-- Track: <!-- for example opt-gemma or ft-gpt-oss -->
-- Model: <!-- its Hub ID, for example openai/gpt-oss-20b: the same value as extra.model in submission.yaml -->
-- Category (optimization tracks): <!-- data-processing | tokenization | sft-step-time | async-rl | weight-sync | other -->
-- Reference row (optimization tracks): <!-- the row ID, the same value as extra.reference_row in submission.yaml -->
-- Best-use tracks: <!-- modal, baseten, nebius, openrouter, firecrawl, lovable, white-circle, or none -->
-- Team lead: <!-- @github-handle -->
+- Track `opt-mistral`
+- Model `mistralai/Mistral-Small-4-119B-2603`
+- Optimization category `tokenization`
+- Reference row `mistral-small-4-tokenization-cpu16`
+- Team lead @RichardFeynmanEnthusiast
 - Branch of the public fork that holds the final code: <!-- for example work -->
 
 ## What changed and why
 
-<!-- Three to six sentences: what you changed, where in Halo, and why it is better. -->
+Offline raw-text preparation splits documents among single-threaded Rust-tokenizer workers by text byte length.
+Each worker filters rejected rows and writes token IDs and attention masks to Arrow. The parent memory-maps the
+output in source order. A single local Parquet file loads directly into Arrow, and scratch maps skip persistent
+cache key generation.
 
 ## Result
 
-<!-- The headline number without and with your change, the unit, and the conditions that fix it: GPU type and
-count, model, sequence length, batch size, seed, repeats. Then one line per measured point, slowdowns included. -->
+Reference measurements are pending.
 
 ## How to reproduce
 
 ```bash
-# the one command from run.command in submission.yaml
+python scripts/benchmarks/reference/compare.py measure mistral-small-4-tokenization-cpu16
 ```
 
 <!-- GPUs it needs, the GPU type you measured on, and how many minutes it takes. -->
@@ -36,10 +37,10 @@ count, model, sequence length, batch size, seed, repeats. Then one line per meas
 
 ## Limits
 
-<!-- Where it does not help, what it costs, what you did not test. -->
+The batched path covers offline raw text with an HF fast tokenizer and holds the tokenized split in RAM.
 
 ## Acknowledgment
 
 <!-- Filled once per participant, after reading the Competition Terms and the README of this branch. -->
 
-- Rules read and accepted by: <!-- @github-handle, YYYY-MM-DD -->
+- @RichardFeynmanEnthusiast accepted the rules on 2026-12-04.
