@@ -1,0 +1,43 @@
+{
+  "side": "base",
+  "repeat": 2,
+  "completed": true,
+  "returncode": 0,
+  "error": null,
+  "server_stop_error": null,
+  "started_at_unix": 1796339841.4404953,
+  "elapsed_seconds": 307.16303968429565,
+  "commit": "db5cca3f2f529557a50dc9c76d116469dfbbdb32",
+  "steps": 20,
+  "gpus": 3,
+  "command": [
+    "torchrun",
+    "--nproc_per_node=2",
+    "scripts/training/grpo/online.py",
+    "scripts/benchmarks/reference/configs/gpt-oss-20b-online-grpo-ep2.yaml",
+    "--output_dir=/scratch/ref/gpt-oss-20b-weight-sync-ep2/launches/base-2/output",
+    "--attn_implementation=flex_attention"
+  ],
+  "run_log": "/scratch/ref/gpt-oss-20b-weight-sync-ep2/launches/base-2/run.log",
+  "server_log": "/scratch/ref/gpt-oss-20b-weight-sync-ep2/launches/base-2/vllm-server.log",
+  "output_dir": "/scratch/ref/gpt-oss-20b-weight-sync-ep2/launches/base-2/output",
+  "scored": true,
+  "score_returncode": 0,
+  "score_command": [
+    "/usr/bin/python",
+    "/tmp/official_base/scripts/benchmarks/reference/rl_metrics.py",
+    "grpo-online",
+    "/scratch/ref/gpt-oss-20b-weight-sync-ep2/launches/base-2/output",
+    "--config",
+    "/tmp/official_base/scripts/benchmarks/reference/configs/gpt-oss-20b-online-grpo-ep2.yaml",
+    "--gpus",
+    "3",
+    "--log",
+    "/scratch/ref/gpt-oss-20b-weight-sync-ep2/launches/base-2/run.log",
+    "--out",
+    "/scratch/ref/gpt-oss-20b-weight-sync-ep2/launches/base-2/rl_metrics.json",
+    "--tree",
+    "/tmp/official_base",
+    "--sync"
+  ]
+}

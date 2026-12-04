@@ -1,0 +1,133 @@
+{
+  "row": "gpt-oss-20b-weight-sync-ep2",
+  "base_commit": "db5cca3f2f529557a50dc9c76d116469dfbbdb32",
+  "head_commit": "3c00ae88357517a72b39fd3e08795c887789709e",
+  "gpu_name": "NVIDIA H200\nNVIDIA H200\nNVIDIA H200",
+  "gpus": 3,
+  "steps": 20,
+  "measured_steps": "3-20",
+  "scoring_command": "scripts/benchmarks/reference/rl_metrics.py grpo-online <output_dir> --config scripts/benchmarks/reference/configs/gpt-oss-20b-online-grpo-ep2.yaml --gpus 3 --log <run.log> --out <rl_metrics.json> --tree <measured_tree> --sync",
+  "sides": {
+    "base": {
+      "seconds_per_sync": [
+        0.89878049492836,
+        0.8906664848327637,
+        0.8536153137683868
+      ],
+      "median_seconds_per_sync": 0.8906664848327637,
+      "spread_seconds": 0.045165181159973145,
+      "spread_fraction_of_median": 0.05070942033757294,
+      "syncs_per_second": 1.1227547202337644
+    },
+    "head": {
+      "seconds_per_sync": [
+        0.5285661816596985,
+        0.5137430429458618,
+        0.5199464857578278
+      ],
+      "median_seconds_per_sync": 0.5199464857578278,
+      "spread_seconds": 0.01482313871383667,
+      "spread_fraction_of_median": 0.028508969903377233,
+      "syncs_per_second": 1.9232748511464386
+    }
+  },
+  "head_over_base_speedup": 1.7129964510378553,
+  "launches": [
+    {
+      "side": "base",
+      "repeat": 1,
+      "seconds_per_sync": 0.89878049492836,
+      "first_sync_s": 1.637833833694458,
+      "load_seconds": 7.237,
+      "load_method": "lazy_safetensors",
+      "reward_window_mean": 0.7847222222222222,
+      "logprob_gap_window_mean": 0.017972845998075273,
+      "generation_length_window_mean": 313.8125,
+      "result_file": "/scratch/ref/gpt-oss-20b-weight-sync-ep2/launches/base-1/rl_metrics.json"
+    },
+    {
+      "side": "head",
+      "repeat": 1,
+      "seconds_per_sync": 0.5285661816596985,
+      "first_sync_s": 1.2415796518325806,
+      "load_seconds": 7.323,
+      "load_method": "lazy_safetensors",
+      "reward_window_mean": 0.7986111111111112,
+      "logprob_gap_window_mean": 0.017769643157306645,
+      "generation_length_window_mean": 397.50694444444446,
+      "result_file": "/scratch/ref/gpt-oss-20b-weight-sync-ep2/launches/head-1/rl_metrics.json"
+    },
+    {
+      "side": "base",
+      "repeat": 2,
+      "seconds_per_sync": 0.8906664848327637,
+      "first_sync_s": 1.8919886350631714,
+      "load_seconds": 7.641,
+      "load_method": "lazy_safetensors",
+      "reward_window_mean": 0.8541666666666666,
+      "logprob_gap_window_mean": 0.017483026927544013,
+      "generation_length_window_mean": 324.3125,
+      "result_file": "/scratch/ref/gpt-oss-20b-weight-sync-ep2/launches/base-2/rl_metrics.json"
+    },
+    {
+      "side": "head",
+      "repeat": 2,
+      "seconds_per_sync": 0.5137430429458618,
+      "first_sync_s": 1.0255080461502075,
+      "load_seconds": 6.69,
+      "load_method": "lazy_safetensors",
+      "reward_window_mean": 0.8819444444444444,
+      "logprob_gap_window_mean": 0.018112639689611063,
+      "generation_length_window_mean": 308.1041666666667,
+      "result_file": "/scratch/ref/gpt-oss-20b-weight-sync-ep2/launches/head-2/rl_metrics.json"
+    },
+    {
+      "side": "base",
+      "repeat": 3,
+      "seconds_per_sync": 0.8536153137683868,
+      "first_sync_s": 1.2578538656234741,
+      "load_seconds": 6.995,
+      "load_method": "lazy_safetensors",
+      "reward_window_mean": 0.8611111111111112,
+      "logprob_gap_window_mean": 0.020290456401805084,
+      "generation_length_window_mean": 309.80555555555554,
+      "result_file": "/scratch/ref/gpt-oss-20b-weight-sync-ep2/launches/base-3/rl_metrics.json"
+    },
+    {
+      "side": "head",
+      "repeat": 3,
+      "seconds_per_sync": 0.5199464857578278,
+      "first_sync_s": 1.2630653381347656,
+      "load_seconds": 6.384,
+      "load_method": "lazy_safetensors",
+      "reward_window_mean": 0.8611111111111112,
+      "logprob_gap_window_mean": 0.018921631595326796,
+      "generation_length_window_mean": 314.44444444444446,
+      "result_file": "/scratch/ref/gpt-oss-20b-weight-sync-ep2/launches/head-3/rl_metrics.json"
+    }
+  ],
+  "exact_push_test": {
+    "completed": true,
+    "returncode": 0,
+    "skipped": false,
+    "error": null,
+    "server_stop_error": null,
+    "started_at_unix": 1796342626.0648642,
+    "elapsed_seconds": 258.69583892822266,
+    "commit": "3c00ae88357517a72b39fd3e08795c887789709e",
+    "command": [
+      "torchrun",
+      "--nproc_per_node=2",
+      "/tmp/exact_push_wrapper.py",
+      "--family",
+      "gpt_oss",
+      "--backend",
+      "vllm",
+      "--ep-size",
+      "2"
+    ],
+    "test_log": "/scratch/ref/gpt-oss-20b-weight-sync-ep2/exact-push-test/test.log",
+    "server_log": "/scratch/ref/gpt-oss-20b-weight-sync-ep2/exact-push-test/vllm-server.log"
+  },
+  "formatted_summary": "gpt-oss-20b-weight-sync-ep2 on NVIDIA H200\nNVIDIA H200\nNVIDIA H200: base median 0.890666 s/sync (spread 0.045165 s, 5.07%); head median 0.519946 s/sync (spread 0.014823 s, 2.85%); speedup 1.712996x"
+}

@@ -54,11 +54,11 @@ base_commit: "db5cca3f2f529557a50dc9c76d116469dfbbdb32"
 # With a reference row, this is its `compare.py measure` command at one point, or the trainer's launch line of
 # an rl or weight-sync row (README, "Measuring an optimization").
 run:
-  command: "torchrun --nproc_per_node=2 scripts/training/grpo/online.py scripts/benchmarks/reference/configs/gpt-oss-20b-online-grpo-ep2.yaml --attn_implementation=flex_attention --output_dir=/tmp/gpt-oss-20b-weight-sync-ep2"       # ONE command that reproduces your result
+  command: "torchrun --nproc_per_node=2 scripts/training/grpo/online.py scripts/benchmarks/reference/configs/gpt-oss-20b-online-grpo-ep2.yaml --attn_implementation=flex_attention --report_to=none --output_dir=/tmp/gpt-oss-20b-weight-sync-ep2"       # ONE command that reproduces your result
   config: "scripts/benchmarks/reference/configs/gpt-oss-20b-online-grpo-ep2.yaml"        # path of the configuration it uses, if any
   gpus: 3           # GPUs it needs, 1 to 8, on one node
   hardware: "H200"  # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. You are ranked per type.
-  minutes: null     # how long the command takes on that hardware
+  minutes: 9        # slowest of six measured launches was 482.58 s; rounded up
 
 # ------------------------------------------------------------------------------------------------------------
 # 3. What you measured                                                                          (every track)
@@ -70,16 +70,19 @@ run:
 result:
   metric: "seconds per weight sync"        # what you measured, for example "tokens per second per GPU" or "task success"
   unit: "seconds"
-  baseline: null    # headline number WITHOUT your change (base commit, or the base model)
-  value: null       # the same WITH it
-  repeats: null     # how many times you measured each side. At least 3.
+  baseline: 0.8906664848327637    # headline number WITHOUT your change (base commit, or the base model)
+  value: 0.5199464857578278       # the same WITH it
+  repeats: 3     # how many times you measured each side. At least 3.
   seed: 42
-  conditions: "Reference row gpt-oss-20b-weight-sync-ep2 on 3x H200 (1 vLLM 0.32.0 server GPU + 2 EP=2 trainer GPUs with --attn_implementation=flex_attention), scored with rl_metrics.py --sync."    # anything else that fixes the measurement: batch size, context length, sampling settings
+  conditions: "Official row gpt-oss-20b-weight-sync-ep2; 3 H200 GPUs (1 vLLM 0.32.0 server GPU, 2 EP=2 trainer GPUs); seed/data_seed 42; 20 steps with steps 3-20 scored by rl_metrics.py --sync. Base seconds/sync by repeat: 0.8987804949, 0.8906664848, 0.8536153138 (median 0.8906664848; spread 0.0451651812, 5.07%). Change: 0.5285661817, 0.5137430429, 0.5199464858 (median 0.5199464858; spread 0.0148231387, 2.85%). Median speedup 1.7129964510x. All launches completed and were scored."    # anything else that fixes the measurement: batch size, context length, sampling settings
   # Every point you measured, slowdowns included, and every point your category requires. A submission that
   # leaves one out isn't judged. For SFT step time the required points are sequence lengths 1k, 2k, 4k, 8k,
   # 16k and 32k, each at batch size 1 and at the largest batch that fits. Long-context work also needs 64k
   # and 128k.
-  points: []        # - {label: "seq 4k, batch 1", baseline: 41200, value: 48900}
+  points:
+  - label: "weight sync, EP=2"
+    baseline: 0.8906664848327637
+    value: 0.5199464857578278
 
 # ------------------------------------------------------------------------------------------------------------
 # 4. Optimization tracks                                                                         (opt-* only)
@@ -155,11 +158,13 @@ writeup: ""         # address of your writeup on your HuggingFace Space or on Lo
                     # are out. Cover: what you did and why, method, results, how to
                     # reproduce, third-party materials, your team lead (Team lead: @your-github-handle), and
                     # a "Platforms used" section.
-artifacts: []       # paths with logs, traces or profiles
+artifacts:
+  - "competition/artifacts/gpt-oss-20b-weight-sync-ep2"
 agents:
   - {name: "Antigravity", model: "Gemini"}          # coding agents used: - {name: "Claude Code", model: "..."}
-notes: "Three-repeat 20-step reference measurement pending; single-run verification and exact weight-push parity check passed on 3x H200 against stock halo:vllm-0.32.0."           # free form: anything else the judges should know
-limitations: "Trainer-side only (stock halo:vllm-0.32.0 server unchanged). Chunk 0 stays synchronous so a failed open remains replayable before any weights land on the server. Live dense parameters and slices of multi-expert 3D banks keep their defensive snapshot copy so neither live parameters nor whole expert banks stay pinned across chunks. Multi-node weight sync was not tested."     # free form: where it does not help, what it costs, what you did not test
+  - {name: "Codex", model: "GPT-6"}
+notes: "Official measurement used the reference config on base db5cca3f2f529557a50dc9c76d116469dfbbdb32 and change 3c00ae88357517a72b39fd3e08795c887789709e. Exact-push test completed with return code 0; unchanged weights had max difference 0.0 across 411 forwarded tensors, and all ten checks passed. Median vLLM startup peak activation and CUDA graph memory were 0.97 GiB and 0.72 GiB on both sides (0 MiB difference)."           # free form: anything else the judges should know
+limitations: "Trainer-side changes only; the vLLM 0.32.0 server image was unchanged. The first chunk remains synchronous so a failed open can be replayed before weights reach the server. Live dense parameters and slices into multi-expert 3D banks keep defensive snapshots. The 4 GiB chunk budget applies only to GPUs with at least 120 GiB when HALO_WEIGHT_SYNC_CHUNK_MB is unset; smaller GPUs keep the 1 GiB default. Multi-node weight sync was not tested."     # free form: where it does not help, what it costs, what you did not test
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.

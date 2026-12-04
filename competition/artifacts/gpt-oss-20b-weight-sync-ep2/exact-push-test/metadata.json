@@ -1,0 +1,23 @@
+{
+  "completed": true,
+  "returncode": 0,
+  "skipped": false,
+  "error": null,
+  "server_stop_error": null,
+  "started_at_unix": 1796342626.0648642,
+  "elapsed_seconds": 258.69583892822266,
+  "commit": "3c00ae88357517a72b39fd3e08795c887789709e",
+  "command": [
+    "torchrun",
+    "--nproc_per_node=2",
+    "/tmp/exact_push_wrapper.py",
+    "--family",
+    "gpt_oss",
+    "--backend",
+    "vllm",
+    "--ep-size",
+    "2"
+  ],
+  "test_log": "/scratch/ref/gpt-oss-20b-weight-sync-ep2/exact-push-test/test.log",
+  "server_log": "/scratch/ref/gpt-oss-20b-weight-sync-ep2/exact-push-test/vllm-server.log"
+}
