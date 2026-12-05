@@ -16,6 +16,7 @@ from liger_kernel.transformers.model.output_classes import LigerMoeCausalLMOutpu
 from transformers.loss import loss_utils
 
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX, chunked_token_sum, cross_entropy_sum, logit_chunk_rows
+from halo.model_loading.liger.frozen_head import FrozenLinearCrossEntropySum
 from halo.models.head_transform import HeadTransform, resolve_head_transform, resolve_head_transform_spec
 from halo.models.introspection.config_access import get_config_field
 from halo.models.introspection.unwrapping import base_transformers_model
@@ -242,18 +243,22 @@ def fused_head_ce_sum(
     targets: torch.Tensor,
     *,
     frozen_head: bool = False,
+    frozen_sum_on_device: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """The fp32 cross-entropy summed over the rows of ``hidden`` under ``transform.project(head, hidden)``, and each
     supervised row's argmax (``-1`` when ignored), through Liger's fused linear cross-entropy: a loop over row chunks,
     each a head GEMM and a Triton cross-entropy kernel that writes the gradients in the forward, so no ``[N, V]`` logits
     plane exists. A logit scale needs a bias-free head; the softcap runs in the cross-entropy kernel. ``frozen_head``
-    leaves the head out of the graph, as Liger keys the weight gradient on the weight's ``requires_grad``."""
+    leaves the head out of the graph. ``frozen_sum_on_device`` also avoids Liger's host read of the target count
+    for a frozen bias-free head on NVIDIA CUDA."""
     weight, bias = transform.kept_rows(head.weight, head.bias)
     if frozen_head:
         weight, bias = weight.detach(), None if bias is None else bias.detach()
     fused_hidden = transform.scale_hidden(hidden)
     if transform.logit_scale is not None:
         fused_hidden = fused_hidden * transform.logit_scale
+    if frozen_sum_on_device and frozen_head and bias is None and hidden.is_cuda and torch.version.hip is None:
+        return FrozenLinearCrossEntropySum.apply(fused_hidden, weight, targets, transform.softcap)
     result = liger_fused_linear_cross_entropy(
         fused_hidden,
         weight,
@@ -268,9 +273,8 @@ def fused_head_ce_sum(
     return result.loss, result.predicted_tokens
 
 
-def fused_head_loss(model: nn.Module) -> Callable[[torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor]]:
-    """:func:`fused_head_ce_sum` bound to ``model``'s head. Raises :class:`FusedHeadLossUnavailable` on a PEFT tuner or
-    a low-precision module on the output embedding, an unverifiable head path, or a logit scale over a biased head."""
+def resolve_fused_head(model: nn.Module) -> tuple[nn.Linear, HeadTransform]:
+    """Verify the plain output embedding and transform before scoring hidden states with the fused head."""
     base = base_transformers_model(model)
     head = base.get_output_embeddings()
     if not isinstance(head, nn.Linear) or type(head).forward is not nn.Linear.forward:
@@ -289,7 +293,15 @@ def fused_head_loss(model: nn.Module) -> Callable[[torch.Tensor, torch.Tensor], 
         raise FusedHeadLossUnavailable(
             f"{type(base).__name__}'s logit scale multiplies a biased head, so it cannot fold onto the hidden states"
         )
-    return functools.partial(fused_head_ce_sum, head, transform)
+    return head, transform
+
+
+def fused_head_loss(
+    model: nn.Module, *, frozen_sum_on_device: bool = False
+) -> Callable[[torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor]]:
+    """:func:`fused_head_ce_sum` bound to ``model``'s verified head and transform."""
+    head, transform = resolve_fused_head(model)
+    return functools.partial(fused_head_ce_sum, head, transform, frozen_sum_on_device=frozen_sum_on_device)
 
 
 def head_token_ce_sum(model: nn.Module, *, fused: bool) -> Callable[..., torch.Tensor]:

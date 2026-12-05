@@ -13,6 +13,31 @@ from halo.data.turn_markers import resolve_eos_token_ids, tokenize_response_temp
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.models.segment_markers import single_row_varlen_kwargs
 
+GLIMMER_EMPTY_LABELS = "_halo_glimmer_empty_labels"
+
+
+def labels_have_no_signal(labels: torch.Tensor, special_token_ids: tuple[int, ...]) -> bool:
+    non_training = labels == LABEL_IGNORE_INDEX
+    for token_id in special_token_ids:
+        non_training |= labels == token_id
+    return bool(non_training.all())
+
+
+class MuseGlimmerTextBatch:
+    """Check for training labels on the host, before the data loader moves the batch."""
+
+    def __init__(self, collator, *, special_token_ids: tuple[int, ...]):
+        self.collator = collator
+        self.special_token_ids = special_token_ids
+        self.required_dataset_columns = getattr(collator, "required_dataset_columns", ())
+
+    def __call__(self, examples):
+        batch = self.collator(examples)
+        labels = batch.get("labels")
+        if isinstance(labels, torch.Tensor) and labels.device.type == "cpu":
+            batch[GLIMMER_EMPTY_LABELS] = labels_have_no_signal(labels, self.special_token_ids)
+        return batch
+
 
 class DataCollatorForCompletionOnlyLM(DataCollatorForLanguageModeling):
     """Every label outside the assistant completions is ignored. Pass ``response_prompt_template`` as token ids where

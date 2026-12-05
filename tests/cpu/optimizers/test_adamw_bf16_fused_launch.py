@@ -208,9 +208,9 @@ def test_tables_address_every_tensor_and_count_its_programs():
     programs = [1, 1, 1, 2, 1]
     assert [triton.cdiv(triton.cdiv(p.numel(), SR_BLOCK_SIZE), _BLOCKS_PER_PROGRAM) for p in params] == programs
     assert num_programs == sum(programs)
-    assert rows[_ROW_FIRST_PROGRAM] == [sum(programs[:i]) for i in range(len(programs))]
-    assert rows[_ROW_NUMEL] == [p.numel() for p in params]
-    assert rows[_ROW_SEED] == [11, 22, 33, 44, 55]
+    assert rows[_ROW_FIRST_PROGRAM.value] == [sum(programs[:i]) for i in range(len(programs))]
+    assert rows[_ROW_NUMEL.value] == [p.numel() for p in params]
+    assert rows[_ROW_SEED.value] == [11, 22, 33, 44, 55]
     for row, role in zip(_ROLE_ROWS, range(4), strict=True):
         base = updates[0].tensors[role]
         for update, offset in zip(updates, rows[row], strict=True):
@@ -228,9 +228,44 @@ def test_tables_keep_per_tensor_scalars_and_seeds():
 
     index, hparams, _ = _launch_tables([first, second])
 
-    assert index.tolist()[_ROW_SEED] == [5, 6]
+    assert index.tolist()[_ROW_SEED.value] == [5, 6]
     assert torch.equal(hparams[:, 0], torch.tensor(first.hparams, dtype=torch.float32))
     assert torch.equal(hparams[:, 1], torch.tensor(second.hparams, dtype=torch.float32))
+
+
+def test_reused_staging_refreshes_seeds_and_gradient_addresses(monkeypatch):
+    class CopyEvent:
+        def record(self, stream):
+            assert stream == "test stream"
+
+        def query(self):
+            return True
+
+    torch_empty = torch.empty
+    monkeypatch.setattr(torch, "empty", lambda *args, pin_memory=False, **kwargs: torch_empty(*args, **kwargs))
+    monkeypatch.setattr(torch.cuda, "Event", CopyEvent)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda device: "test stream")
+
+    first, second = (torch.zeros(32, dtype=torch.bfloat16) for _ in range(2))
+    initial = [_update(first, 1), _update(second, 2)]
+    staging = adamw_bf16._LaunchStaging()
+    index1, _, programs = staging.copy(initial, first.device)
+    static = staging.metadata.static_index
+    shifted_grads = torch.zeros(128, dtype=torch.bfloat16)
+    next_updates = [
+        update._replace(tensors=(p, grad, *update.tensors[2:]), seed=seed)
+        for update, p, grad, seed in zip(
+            initial, (first, second), (shifted_grads[96:], shifted_grads[:32]), (31, 32), strict=True
+        )
+    ]
+    index2, _, next_programs = staging.copy(next_updates, first.device)
+
+    assert len(staging.slots) == 1 and staging.metadata.static_index is static and next_programs == programs
+    assert index1[_ROW_SEED.value].tolist() == [1, 2]
+    assert index2[_ROW_SEED.value].tolist() == [31, 32]
+    assert index2[adamw_bf16._ROW_GRAD.value].tolist() == [0, -96]
+    for row in (_ROW_FIRST_PROGRAM, _ROW_NUMEL, adamw_bf16._ROW_P, adamw_bf16._ROW_EA, adamw_bf16._ROW_EASQ):
+        assert torch.equal(index1[row.value], index2[row.value])
 
 
 @pytest.mark.parametrize(
@@ -342,9 +377,9 @@ def test_fused_update_carries_its_param_step_scalars_and_seed():
 
 
 @pytest.mark.parametrize("major_minor", _CAPABILITIES, ids=lambda c: f"sm{c[0]}{c[1]}")
-def test_only_sm100_and_sm103_launch_many_tensors_at_once(capability, major_minor):
+def test_hopper_and_blackwell_launch_many_tensors_at_once(capability, major_minor):
     capability(major_minor)
-    expected = _MAX_TENSORS_PER_LAUNCH if major_minor in {(10, 0), (10, 3)} else 1
+    expected = _MAX_TENSORS_PER_LAUNCH if major_minor in {(9, 0), (10, 0), (10, 3)} else 1
     assert _tensors_per_launch(torch.device("cuda", 0)) == expected
 
 
@@ -352,7 +387,7 @@ def test_only_sm100_and_sm103_launch_many_tensors_at_once(capability, major_mino
     ("parameter", "major_minor", "named_step"),
     [
         (_CudaParameter, (10, 3), f"(SR, fused Triton step, up to {_MAX_TENSORS_PER_LAUNCH} per launch)"),
-        (_CudaParameter, (9, 0), "(SR, fused Triton step, up to 1 per launch)"),
+        (_CudaParameter, (9, 0), f"(SR, fused Triton step, up to {_MAX_TENSORS_PER_LAUNCH} per launch)"),
         (nn.Parameter, (10, 3), "(SR, eager step)"),
     ],
     ids=["sm103", "sm90", "off_cuda"],
@@ -371,7 +406,7 @@ def test_the_build_line_names_the_step_the_bf16_params_take(capability, caplog, 
     assert named_step in line, line
 
 
-@pytest.mark.parametrize("major_minor", [(10, 0), (9, 0)], ids=["sm100", "sm90"])
+@pytest.mark.parametrize("major_minor", [(10, 0), (9, 0), (8, 0)], ids=["sm100", "sm90", "sm80"])
 def test_step_launches_full_chunks_from_each_steps_tensors(monkeypatch, capability, major_minor):
     """Grads reallocated between steps (an FSDP2 reshard) are addressed where they now live."""
     capability(major_minor)
@@ -381,7 +416,7 @@ def test_step_launches_full_chunks_from_each_steps_tensors(monkeypatch, capabili
         "_launch_fused",
         lambda updates, index, _, __, scale, ___, table_size: launches.append((updates[:], index, scale, table_size)),
     )
-    monkeypatch.setattr(torch.Tensor, "pin_memory", lambda self: self)
+    monkeypatch.setattr(adamw_bf16._LaunchStaging, "copy", lambda self, updates, device: _launch_tables(updates))
     # Two full launches of the aligned key go out mid-step and leave it empty; the odd-sized key ends partial.
     sizes = [32] * 250 + [33] * 5 + [0] + [32] * 262 + [33] * 5
     params = [_CudaParameter(torch.zeros(n, dtype=torch.bfloat16)) for n in sizes]
@@ -407,13 +442,13 @@ def test_step_launches_full_chunks_from_each_steps_tensors(monkeypatch, capabili
 
         aligned = [id(p) for p, n in zip(params, sizes, strict=True) if n == 32]
         odd = [id(p) for p, n in zip(params, sizes, strict=True) if n == 33]
-        if major_minor == (10, 0):
+        if major_minor in {(9, 0), (10, 0)}:
             cap = _MAX_TENSORS_PER_LAUNCH
             expected = [aligned[:cap], aligned[cap : 2 * cap], odd]
         else:
             expected = [[id(p)] for p, n in zip(params, sizes, strict=True) if n]
         assert [[id(update.param) for update in updates] for updates, _, _, _ in launches] == expected, step
-        width = _MAX_TENSORS_PER_LAUNCH if major_minor == (10, 0) else 1
+        width = _MAX_TENSORS_PER_LAUNCH if major_minor in {(9, 0), (10, 0)} else 1
         assert {table_size for *_, table_size in launches} == {width}, "every launch searches the device's full table"
         assert all(
             launched is None if scale is None else torch.equal(launched, scale) for _, _, launched, _ in launches
@@ -421,7 +456,7 @@ def test_step_launches_full_chunks_from_each_steps_tensors(monkeypatch, capabili
         assert [p._version for p in params] == [v + 1 for v in versions], "every fused param's version moves"
         for updates, index, _, _ in launches:
             rows = index.tolist()
-            assert rows[_ROW_SEED] == [update.seed for update in updates]
+            assert rows[_ROW_SEED.value] == [update.seed for update in updates]
             for row, role in zip(_ROLE_ROWS, range(4), strict=True):
                 base = updates[0].tensors[role]
                 for update, offset in zip(updates, rows[row], strict=True):
@@ -437,7 +472,7 @@ def test_a_changing_set_of_gradients_compiles_one_variant_per_specialization(mon
     """An EP rank whose local experts get no tokens holds no gradient, so the count moves per step. Run on sm_103;
     elsewhere every launch steps one tensor."""
     capability((10, 3))
-    monkeypatch.setattr(torch.Tensor, "pin_memory", lambda self: self)
+    monkeypatch.setattr(adamw_bf16._LaunchStaging, "copy", lambda self, updates, device: _launch_tables(updates))
     kernel = adamw_bf16._adam_bf16_sr_kernel
     bind = create_function_from_signature(kernel.signature, kernel.params, BaseBackend)
     count_arg = kernel.arg_names.index("num_tensors")

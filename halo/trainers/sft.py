@@ -9,17 +9,23 @@ from typing import ClassVar
 import datasets
 import torch
 from transformers import Trainer
+from transformers.modeling_outputs import CausalLMOutputWithPast
 from trl import SFTTrainer
 from trl.trainer.utils import entropy_from_logits
 
+from halo.data.collators.padded import GLIMMER_EMPTY_LABELS, MuseGlimmerTextBatch
 from halo.distributed.context_parallel.sequence_chunks import cp_local_targets, cp_shift_against_full_labels
-from halo.kernels.logprobs import LABEL_IGNORE_INDEX
+from halo.kernels.logprobs import LABEL_IGNORE_INDEX, cross_entropy_sum
+from halo.model_loading.liger.cross_entropy import FusedHeadLossUnavailable, fused_head_ce_sum, resolve_fused_head
 from halo.model_loading.tokenizer_setup import resolve_tokenizer
 from halo.models.attention.tree_plan import TREE_ATTENTION_KEY
+from halo.models.families.muse_glimmer import GlimmerHiddenState, supports_glimmer_hidden_state
+from halo.models.head_transform import HeadTransform
 from halo.models.introspection.unwrapping import base_transformers_model
 from halo.models.moe.balancing import expert_load_token_weights
 from halo.models.moe.config_fields import require_router_aux_loss_coef
 from halo.models.mtp.acceptance import MTP_ACCEPTANCE_GREEDY, MTP_ACCEPTANCE_TV, MTP_SCORED_POSITIONS, MTP_TOP1
+from halo.models.mtp.head import find_mtp_head
 from halo.runtime.ranks import is_global_main_process
 from halo.trainers.construction.ctor_slots import get_ctor_arg, get_ctor_config, resolve_ctor_positions
 from halo.trainers.construction.trainer_rules import reject_cp_packed_collator, reject_multi_document_collator
@@ -29,6 +35,9 @@ from halo.trainers.metrics.world_metrics import WorldMetrics
 logger = logging.getLogger(__name__)
 
 _CTOR_POSITIONS = resolve_ctor_positions(SFTTrainer, "model", "args", "data_collator", "train_dataset")
+_GLIMMER_FUSED_NLL_MIN_TOKENS = 4096
+_GLIMMER_COMPACT_NLL_MIN_TOKENS = 8192
+_GlimmerHead = tuple[torch.nn.Linear, HeadTransform]
 
 
 def _hand_trl_a_row_stand_in(ctor_args: tuple, kwargs: dict) -> tuple[tuple, dict, torch.utils.data.Dataset | None]:
@@ -67,6 +76,64 @@ def _replace_chunked_nll_loss_type(training_args) -> None:
             "projection, which skips the family's head transform and the router aux loss."
         )
     training_args.loss_type = "nll"
+
+
+def _glimmer_token_nll(model, head, transform, inputs, labels, num_items_in_batch, *, dense=False, compact=False):
+    capture = GlimmerHiddenState()
+    model(**{**inputs, "labels": None, "use_cache": False, "glimmer_hidden_state": capture})
+    hidden = capture.hidden
+    if hidden is None:
+        raise RuntimeError("Muse Glimmer's SFT forward did not return decoder hidden states.")
+    shift_hidden = hidden[:, :-1]
+    shift_labels = labels[:, 1:]
+    active_mask = shift_labels != LABEL_IGNORE_INDEX
+    active_count = active_mask.sum()
+    if dense:
+        logits = transform.project(head, shift_hidden)
+        loss_sum = cross_entropy_sum(logits.flatten(0, 1), shift_labels.flatten())
+        correct = (logits.detach().argmax(dim=-1).eq(shift_labels) & active_mask).sum()
+    elif not compact:
+        targets = shift_labels.flatten()
+        loss_sum, predicted = fused_head_ce_sum(
+            head,
+            transform,
+            shift_hidden.flatten(0, 1),
+            targets,
+            frozen_head=not head.weight.requires_grad,
+            frozen_sum_on_device=True,
+        )
+        correct = (predicted.eq(targets) & active_mask.flatten()).sum()
+    else:
+        active_positions = active_mask.nonzero(as_tuple=True)
+        active_hidden = hidden[active_positions]
+        if active_hidden.shape[0] == 0:
+            # The zero still reaches the decoder and any trainable head in backward.
+            loss_sum = active_hidden.float().sum()
+            if head.weight.requires_grad:
+                loss_sum = loss_sum + head.weight[:0].float().sum()
+            correct = loss_sum.detach()
+        else:
+            targets = shift_labels[active_positions]
+            loss_sum, predicted = fused_head_ce_sum(
+                head,
+                transform,
+                active_hidden,
+                targets,
+                frozen_head=not head.weight.requires_grad,
+                frozen_sum_on_device=True,
+            )
+            correct = predicted.eq(targets).sum()
+    count = active_count.clamp_min(1).float()
+    if num_items_in_batch is None:
+        denom = count
+    elif torch.is_tensor(num_items_in_batch):
+        denom = num_items_in_batch.clamp_min(1)
+    else:
+        denom = max(num_items_in_batch, 1)
+    loss = loss_sum / denom
+    outputs = CausalLMOutputWithPast(loss=loss, logits=None)
+    outputs.token_accuracy = correct / count
+    return loss, outputs
 
 
 @torch.no_grad()
@@ -129,6 +196,7 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
     # False for a subclass whose own loss records none of the loss metrics below: their per-log flush would be a
     # world collective carrying nothing.
     RECORDS_LOSS_METRICS: ClassVar[bool] = True
+    _glimmer_head_cache: tuple[torch.nn.Module, _GlimmerHead | None] | None = None
 
     def __init__(self, *args, **kwargs):
         _replace_chunked_nll_loss_type(get_ctor_config(args, kwargs, _CTOR_POSITIONS))
@@ -146,20 +214,126 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
             # The CP loss is its own mean: HF's num_items_in_batch scaling would inflate it cp_size x.
             self.model_accepts_loss_kwargs = False
         self._configure_distributed_modes()
+        if self._plain_glimmer and self.args.device.type == "cuda":
+            self.data_collator = MuseGlimmerTextBatch(
+                self.data_collator,
+                special_token_ids=tuple(
+                    value
+                    for name in ("pad_token_id", "eos_token_id")
+                    if (value := getattr(self.processing_class, name, None)) is not None
+                ),
+            )
+            self._warm_glimmer_nll()
 
         self._loss_metrics = {"train": WorldMetrics(), "eval": WorldMetrics()}
+
+    def _prepare_inputs(self, inputs):
+        if GLIMMER_EMPTY_LABELS in inputs:
+            inputs = dict(inputs)
+            if inputs.pop(GLIMMER_EMPTY_LABELS):
+                self._warn_once_on_empty_labels(inputs, no_signal=True)
+        return super()._prepare_inputs(inputs)
+
+    @cached_property
+    def _plain_glimmer(self) -> bool:
+        return (
+            getattr(getattr(self.model, "config", None), "model_type", None) == "muse_glimmer"
+            and self.parallelism_config.stage_world_size == 1
+            and not self.parallelism_config.has_custom_parallelism
+            and not self._accelerate_manages_wrap
+            and self.args.n_gpu <= 1
+            and not self.args.torch_compile
+            and not self.is_deepspeed_enabled
+        )
+
+    @cached_property
+    def _supports_glimmer_nll(self) -> bool:
+        if not self._plain_glimmer or self.args.loss_type != "nll" or self.args.use_liger_kernel:
+            return False
+        base = base_transformers_model(self.model)
+        return find_mtp_head(base) is None and not (base.config.output_hidden_states or base.config.output_attentions)
+
+    def _glimmer_head(self, model) -> _GlimmerHead | None:
+        base = base_transformers_model(model)
+        cached = self._glimmer_head_cache
+        if cached is not None and cached[0] is base:
+            return cached[1]
+        if not supports_glimmer_hidden_state(base):
+            return None
+        try:
+            head = resolve_fused_head(base)
+        except FusedHeadLossUnavailable:
+            head = None
+        self._glimmer_head_cache = (base, head)
+        return head
+
+    def _warm_glimmer_nll(self):
+        if not self._supports_glimmer_nll or self.LOSS_READS_LOGITS:
+            return
+        resolved = self._glimmer_head(self.model)
+        if resolved is None:
+            return
+        head, transform = resolved
+        weight = head.weight
+        with torch.enable_grad():
+            hidden = weight.new_zeros((32, weight.shape[-1]), requires_grad=True)
+            targets = torch.zeros(len(hidden), dtype=torch.long, device=weight.device)
+            loss, _ = fused_head_ce_sum(
+                head, transform, hidden, targets, frozen_head=not weight.requires_grad, frozen_sum_on_device=True
+            )
+            torch.autograd.grad(loss, hidden)
+
+    def _fused_glimmer_nll(self, model, inputs, labels, num_items_in_batch, prediction_loss_only):
+        if (
+            labels is None
+            or not labels.is_cuda
+            or not self._supports_glimmer_nll
+            or self.LOSS_READS_LOGITS
+            or self.aux_loss_enabled
+            or self.label_smoother is not None
+            or self.compute_loss_func is not None
+            or (not self.model.training and prediction_loss_only is not True)
+            or any(key in inputs for key in ("shift_labels", TREE_ATTENTION_KEY, "logits_to_keep", "adapter_names"))
+            or inputs.get("cache") is not None
+            or inputs.get("past_key_values") is not None
+            or inputs.get("output_hidden_states", False)
+            or inputs.get("output_attentions", False)
+        ):
+            return None
+        # Only ordinary LoRA keeps the backbone's sequence aligned with the original labels.
+        peft_config = getattr(model, "active_peft_config", None)
+        if peft_config is not None and peft_config.is_prompt_learning:
+            return None
+        resolved = self._glimmer_head(model)
+        if resolved is None:
+            return None
+        head, transform = resolved
+        # A short batch fits one projection. Keep ignore-index masking on the device and avoid the fused
+        # head's host reads and many small vocabulary GEMMs. Long batches still bound the logits allocation.
+        return _glimmer_token_nll(
+            model,
+            head,
+            transform,
+            inputs,
+            labels,
+            num_items_in_batch,
+            dense=labels.numel() < _GLIMMER_FUSED_NLL_MIN_TOKENS,
+            compact=labels.numel() >= _GLIMMER_COMPACT_NLL_MIN_TOKENS,
+        )
 
     def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
         """Under CP, the wrapper's loss on this rank's chunk. Metrics are recorded for the once-per-log flush, where
         TRL gathers and reads them per micro-batch."""
-        self._warn_once_on_empty_labels(inputs)
+        labels = inputs.get("labels")
+        if not (self._plain_glimmer and labels is not None and labels.is_cuda):
+            self._warn_once_on_empty_labels(inputs)
         prediction_loss_only = inputs.pop("_prediction_loss_only", None)
         inputs["use_cache"] = False
         config = self.parallelism_config
         cp_shard = (self.cp_config.cp_rank, config.cp_size) if config.is_cp_mode else None
         if cp_shard is not None:
             self._pad_to_cp_multiple(inputs)
-        # Set aside: HF pops the labels under a label smoother or a compute_loss_func.
+        # Keep the post-padding labels: HF pops them under a label smoother or a compute_loss_func.
         labels = inputs.get("labels")
         if cp_shard is not None:
             # No num_items_in_batch: per-token loss scaling is wrong under CP.
@@ -168,9 +342,13 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
             self._add_trl_forward_inputs(inputs, prediction_loss_only)
             tree_plan = inputs.get(TREE_ATTENTION_KEY)
             with expert_load_token_weights(None if tree_plan is None else tree_plan["leaf_count"]):
-                loss, outputs = Trainer.compute_loss(
-                    self, model, inputs, return_outputs=True, num_items_in_batch=num_items_in_batch
-                )
+                fused = self._fused_glimmer_nll(model, inputs, labels, num_items_in_batch, prediction_loss_only)
+                if fused is None:
+                    loss, outputs = Trainer.compute_loss(
+                        self, model, inputs, return_outputs=True, num_items_in_batch=num_items_in_batch
+                    )
+                else:
+                    loss, outputs = fused
             loss = self._weigh_router_aux_loss(model, loss, outputs, num_items_in_batch)
         training = self.model.training
         _record_loss_metrics(
@@ -270,6 +448,8 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
     def prediction_step(self, model, inputs, prediction_loss_only, ignore_keys=None):
         """Route loss-only eval through Liger's fused CE rather than materialize full ``[B, S, vocab]`` fp32 logits;
         every other clause names a consumer that still needs real logits."""
+        if prediction_loss_only and self._plain_glimmer and inputs.get("labels") is not None:
+            inputs = {**inputs, "_prediction_loss_only": True}
         if (
             prediction_loss_only
             and not self.LOSS_READS_LOGITS

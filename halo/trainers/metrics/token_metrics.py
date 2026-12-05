@@ -10,6 +10,7 @@ from typing import Any
 
 import torch
 
+from halo.data.collators.padded import labels_have_no_signal
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.models.attention.tree_plan import TREE_ATTENTION_KEY
 from halo.runtime.ranks import get_global_world_size, is_global_main_process
@@ -239,7 +240,7 @@ class TokenMetricsMixin:
         if previous is not None or output_tokens > 0:
             self._cumulative_unmasked_output_tokens = (previous or 0) + output_tokens
 
-    def _warn_once_on_empty_labels(self, inputs: dict) -> None:
+    def _warn_once_on_empty_labels(self, inputs: dict, *, no_signal: bool | None = None) -> None:
         """Warn once if a batch has no training signal (every label -100, pad or eos). First optimizer step only: the
         collator config is static, and ``.all()`` is a host sync."""
         if self._warned_empty_labels:
@@ -249,13 +250,15 @@ class TokenMetricsMixin:
         labels = inputs.get("labels")
         if labels is None:
             return
-        non_training = labels == LABEL_IGNORE_INDEX
-        tokenizer = getattr(self, "processing_class", None)
-        for attr in ("pad_token_id", "eos_token_id"):
-            token_id = getattr(tokenizer, attr, None)
-            if token_id is not None:
-                non_training = non_training | (labels == token_id)
-        if non_training.all():
+        if no_signal is None:
+            tokenizer = getattr(self, "processing_class", None)
+            special_token_ids = tuple(
+                value
+                for name in ("pad_token_id", "eos_token_id")
+                if (value := getattr(tokenizer, name, None)) is not None
+            )
+            no_signal = labels_have_no_signal(labels, special_token_ids)
+        if no_signal:
             self._warned_empty_labels = True
             if is_global_main_process():
                 logger.warning(

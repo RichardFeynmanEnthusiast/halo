@@ -17,6 +17,7 @@ from halo.log import KEY_PREVIEW_COUNT
 from halo.model_loading.dtype import has_packed_quantized_params, resolve_training_dtype
 from halo.models.introspection.unwrapping import find_peft_model
 from halo.models.mtp.head import frozen_trunk_params
+from halo.optimizers.adamw_bf16 import AdamWBF16
 from halo.runtime.collectives import nccl_safe_broadcast
 from halo.runtime.consensus import reject_across_ranks
 from halo.runtime.ranks import is_global_main_process
@@ -26,6 +27,7 @@ from halo.trainers.construction.trainer_rules import (
     reject_fsdp_knobs_under_qlora,
 )
 from halo.trainers.parallelism.ep_layers import require_ep_config
+from halo.trainers.parallelism.grad_clipping import is_clipping_enabled
 
 logger = logging.getLogger(__name__)
 
@@ -101,6 +103,23 @@ def reject_unsynced_trainable_params(
 
 
 class ModeSetupMixin:
+    def _install_plain_dp_clip(self) -> None:
+        config = self.parallelism_config
+        if (
+            config.stage_world_size == 1
+            and not config.has_custom_parallelism
+            and not self._accelerate_manages_wrap
+            and self.args.n_gpu <= 1
+            and not self.is_deepspeed_enabled
+            and isinstance(self.optimizer, AdamWBF16)
+            and self.optimizer is not getattr(self, "_plain_dp_clip_optimizer", None)
+        ):
+            self.optimizer.warm_plain_cuda_step(deferred_clip=is_clipping_enabled(self.args.max_grad_norm))
+            self.accelerator.clip_grad_norm_ = self._global_norm_clip(
+                "Data-parallel", lambda _: None, defer_to_optimizer=True
+            )
+            self._plain_dp_clip_optimizer = self.optimizer
+
     def _wrap_for_parallel_mode(self) -> None:
         """PP, EP+TP, EP+CP, CP, TP, EP, an accelerate-managed launch, or plain DP. TP and CP precede the EP branch,
         which ``needs_ep_layers`` (on by default) would otherwise take for a dense TP-only model."""

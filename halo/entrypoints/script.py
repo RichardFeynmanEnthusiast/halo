@@ -85,11 +85,12 @@ def _enable_flash_determinism_from_args(parsed: Sequence[Any]) -> None:
         enable_flash_attention_deterministic()
 
 
-def parse_script_args(*dataclass_types: type) -> Any:
+def parse_script_args(*dataclass_types: type, provided_fields: set[str] | None = None) -> Any:
     """COLLECTIVE: parse into ``dataclass_types``, returned in order (the instance alone for one type), and tee the
     console into ``output_dir``. The process group comes up before any dataclass is built: constructing a
     TrainingArguments touches ``self.device``, which makes accelerate initialize the default group without
-    ``device_id``, costing a ``new_group`` per mesh dim and leaving every barrier to infer its device."""
+    ``device_id``, costing a ``new_group`` per mesh dim and leaving every barrier to infer its device.
+    ``provided_fields`` receives keys from the parsed values before dataclass defaults are applied."""
     configure_training_logging()
     init_distributed()
     # Before the first Hub read: a follower reads only the cache its scope's main rank fills.
@@ -98,6 +99,8 @@ def parse_script_args(*dataclass_types: type) -> Any:
     )
     parser = HaloArgumentParser(dataclass_types)
     values = parser.load_values()
+    if provided_fields is not None:
+        provided_fields.update(values)
     if isinstance(values.get("output_dir"), str):
         # Rank 0's expansion: a per-rank datetime.now() can straddle a second, teeing each node's run.log elsewhere.
         values["output_dir"] = broadcast_from_rank0(expand_strftime_directives(values["output_dir"]))
@@ -216,6 +219,8 @@ def configure_balancing_and_build_callbacks(
     packed_rows: bool = False,
     multimodal_rows: bool = False,
     teacher_is_student_checkpoint: bool = False,
+    uniform_row_length: int | None = None,
+    automatic_checkpointing: bool = False,
 ) -> list:
     """COLLECTIVE. Configure MoE balancing for ``context.trainer_cls``'s loss and weight-sync capabilities, then build
     the callback roster, the checkpointing plan last. ``packed_rows`` and ``multimodal_rows`` describe the collator.
@@ -238,17 +243,20 @@ def configure_balancing_and_build_callbacks(
         generate_callback=generate_callback,
         max_seq_len=max_seq_len,
     )
-    if args.gradient_checkpointing_plan == "auto":
-        callbacks.append(
-            build_gradient_checkpointing_plan_callback(
-                training_config,
-                model,
-                context.parallelism_config,
-                context.trainer_cls,
-                packed_rows=packed_rows,
-                multimodal_rows=multimodal_rows,
-            )
+    explicit_plan = args.gradient_checkpointing_plan == "auto"
+    if explicit_plan or automatic_checkpointing:
+        plan = build_gradient_checkpointing_plan_callback(
+            training_config,
+            model,
+            context.parallelism_config,
+            context.trainer_cls,
+            packed_rows=packed_rows,
+            multimodal_rows=multimodal_rows,
+            uniform_row_length=uniform_row_length,
+            automatic=not explicit_plan,
         )
+        if plan is not None:
+            callbacks.append(plan)
     return callbacks
 
 

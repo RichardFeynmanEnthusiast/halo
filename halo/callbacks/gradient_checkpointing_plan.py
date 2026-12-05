@@ -32,6 +32,7 @@ from halo.models.gradient_checkpointing_plan import (
     plan_budget_bytes,
     plan_layers,
     recompute_floor_index,
+    refusal_reasons,
     reject_unplannable_run,
     resolve_policy,
 )
@@ -112,6 +113,7 @@ class StepMemoryProbe:
         checkpointed)."""
         for layer, checkpoint in self._checkpoint_funcs.items():
             layer._gradient_checkpointing_func = checkpoint
+        self._checkpoint_funcs.clear()
         self._early_stop.__exit__(None, None, None)
         if not self._recompute:
             return None
@@ -234,6 +236,7 @@ def build_plan_context(
     *,
     packed_rows: bool,
     multimodal_rows: bool,
+    uniform_row_length: int | None = None,
 ) -> PlanContext:
     """The refusal facts of this run, ``packed_rows`` and ``multimodal_rows`` as its collator builds them."""
     gc_kwargs = training_config.gradient_checkpointing_kwargs or {}
@@ -250,6 +253,7 @@ def build_plan_context(
         multimodal_rows=multimodal_rows,
         ep_group_size=parallelism_config.ep_group_size,
         looped_layers=is_looped(model.config),
+        uniform_row_length=uniform_row_length,
     )
 
 
@@ -354,9 +358,13 @@ def build_gradient_checkpointing_plan_callback(
     *,
     packed_rows: bool,
     multimodal_rows: bool,
-) -> GradientCheckpointingPlanCallback:
+    uniform_row_length: int | None = None,
+    automatic: bool = False,
+) -> GradientCheckpointingPlanCallback | None:
     """COLLECTIVE: the callback, floored by the record in ``output_dir`` and budgeted on the world's smallest device.
     Raises ``ValueError`` with every reason the run cannot take a plan, and on every rank when fingerprints differ."""
+    if automatic and not torch.cuda.is_available():
+        return None
     if not torch.cuda.is_available():
         raise ValueError("gradient_checkpointing_plan: auto measures CUDA allocator readings and needs a GPU.")
     context = build_plan_context(
@@ -366,7 +374,10 @@ def build_gradient_checkpointing_plan_callback(
         trainer_cls,
         packed_rows=packed_rows,
         multimodal_rows=multimodal_rows,
+        uniform_row_length=uniform_row_length,
     )
+    if automatic and refusal_reasons(context):
+        return None
     reject_unplannable_run(context)
     # The world MIN: one GPU model can report different totals (ECC mode, driver reservations).
     total_device_bytes = rank_min([torch.cuda.get_device_properties(torch.cuda.current_device()).total_memory])[0]
@@ -377,6 +388,8 @@ def build_gradient_checkpointing_plan_callback(
         num_layers=context.num_layers,
         total_device_bytes=total_device_bytes,
     )
+    if uniform_row_length is not None:
+        fingerprint["uniform_row_length"] = uniform_row_length
     context = replace(context, fingerprint=fingerprint)
     reject_divergent_settings(
         fingerprint,

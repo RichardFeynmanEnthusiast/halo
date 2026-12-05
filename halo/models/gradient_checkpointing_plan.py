@@ -6,7 +6,9 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
+import pyarrow.compute as pc
 import torch
+from datasets import Dataset
 from transformers.modeling_layers import GradientCheckpointingLayer
 
 from halo.models.introspection.module_tree import backbone_with_layers, decoder_layers
@@ -54,6 +56,7 @@ class PlanContext:
     multimodal_rows: bool
     ep_group_size: int
     looped_layers: bool
+    uniform_row_length: int | None = None
     fingerprint: dict[str, Any] = field(default_factory=dict)
 
 
@@ -93,10 +96,10 @@ def refusal_reasons(ctx: PlanContext) -> list[str]:
         reasons.append(
             "auto_find_batch_size answers an OOM by halving the batch mid-run, under a plan measured for the full one"
         )
-    if not ctx.packed_rows:
+    if not ctx.packed_rows and ctx.uniform_row_length is None:
         reasons.append(
             "the collator does not pack the rows, so micro-batches vary in token count and the measured step need "
-            "not be the largest (SFT packs them under packing: true or from a corpus pre-processed packed)"
+            "not be the largest (SFT requires packing or pre-tokenized rows of one length)"
         )
     if ctx.multimodal_rows:
         reasons.append("multimodal rows: vision activations do not scale with the measured text shape")
@@ -106,6 +109,23 @@ def refusal_reasons(ctx: PlanContext) -> list[str]:
             "per pass, where the plan prices one per layer"
         )
     return reasons
+
+
+def uniform_pretokenized_row_length(dataset) -> int | None:
+    """One positive input-id length across the whole Arrow split, including any selected row indices."""
+    if not isinstance(dataset, Dataset) or not len(dataset) or "input_ids" not in dataset.column_names:
+        return None
+    min_len = max_len = None
+    for batch in dataset.select_columns(["input_ids"]).with_format("arrow").iter(batch_size=4096):
+        lengths = pc.list_value_length(batch.column("input_ids"))
+        if lengths.null_count:
+            return None
+        limits = pc.min_max(lengths).as_py()
+        min_len = limits["min"] if min_len is None else min(min_len, limits["min"])
+        max_len = limits["max"] if max_len is None else max(max_len, limits["max"])
+        if min_len != max_len:
+            return None
+    return min_len or None
 
 
 def reject_unplannable_run(ctx: PlanContext) -> None:

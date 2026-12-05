@@ -115,6 +115,8 @@ def hidden_state_backbone(model: torch.nn.Module) -> torch.nn.Module | None:
     composite, the text tower's backbone. Wrappers are peeled."""
     base = base_transformers_model(model)
     backbone = base.base_model
+    if getattr(getattr(base, "config", None), "model_type", None) == "muse_glimmer":
+        return backbone_with_layers(base)
     return backbone if backbone is not base else backbone_with_layers(base)
 
 

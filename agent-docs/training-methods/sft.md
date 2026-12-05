@@ -124,6 +124,8 @@ Axis sizes are CLI flags: `--expert_parallel_size`, `--context_parallel_size`, `
 
 Under CP a batch whose length is not a multiple of `cp_size` is right-padded in `compute_loss`, and a tokenizer with no `pad_token_id` raises there. The loss normalizes over the CP group's tokens; metrics come off the local chunk. With `fused_linear_cross_entropy` on, the CP wrapper scores each chunk without a logits plane ([CP fused head loss](../parallelism/context-parallelism.md#fused-head-loss)). In every mode the metrics are reduced once per log, not per micro-batch ([details](../reference/trainer-architecture.md#sft-loss-and-metrics)).
 
+On one GPU, [Muse Glimmer](../models/muse-glimmer.md#text-sft-on-one-gpu) uses a dense projection for short NLL batches and a fused head for longer ones. Both report supervised token accuracy and omit entropy.
+
 See [Trainer Compatibility](../reference/trainer-architecture.md#trainer-compatibility) and [Supported Models](../models/README.md#compatibility-matrix).
 
 ## MTP heads

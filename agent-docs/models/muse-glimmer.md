@@ -15,9 +15,17 @@ The checkpoint's keys are the module paths, so no conversion mapping is involved
 
 ## Loading
 
-The release loads whole as `MuseGlimmerForConditionalGeneration` and trains on the generic dense path under FSDP2. transformers maps no causal-LM class for `muse_glimmer` or `muse_glimmer_text`, so `text_only_model: true` is refused, and every recipe loads the tower too. Text rows never reach it, so its parameters get no gradient ([Data Parallelism → Shard groups](../parallelism/data-parallelism.md#shard-groups)). After a 6-step full fine-tune on the release, the 809 tensors outside the language model (tower and projector) saved bit for bit as they shipped ([Status](#status)).
+The release loads whole as `MuseGlimmerForConditionalGeneration` and trains on the generic dense path under FSDP2. transformers maps no causal-LM class for `muse_glimmer` or `muse_glimmer_text`, so `text_only_model: true` is refused, and image runs load the tower. Text rows never reach it, so its parameters get no gradient ([Data Parallelism → Shard groups](../parallelism/data-parallelism.md#shard-groups)). After a 6-step full fine-tune on the release, the 809 tensors outside the language model (tower and projector) saved bit for bit as they shipped ([Status](#status)).
+
+Text SFT replaces the tower and projector with identities during loading when saving is disabled or the run saves only text adapters. A run targeting any vision module keeps the vision weights. The checkpoint uses separate `vision_adapter` and `vision_projection` modules for its projector.
 
 Reward modelling and classification build `MuseGlimmerForSequenceClassification` (`halo/models/upstream/seq_cls_heads.py`), a score head pooled at the last real token of the composite's backbone.
+
+## Text SFT on one GPU
+
+The NLL path calls the PEFT model to get the text decoder output with the KV cache and internal output projection disabled. The trainer verifies the head and its transform once per loaded base model. Batches below 4,096 token positions use one dense projection and cross-entropy with ignore labels. From 4,096 through 8,191 positions the chunked fused head reads the shifted labels directly. At 8,192 positions and above it compacts the supervised positions to bound the logits allocation. The frozen, bias-free CUDA head evaluates the summed fused loss without reading the target count back to the host. All three paths apply the Glimmer logit multiplier and softcap. Evaluations that consume logits still get the full output.
+
+Learned decoder scales use Liger RMSNorm at every batch size. The sandwich norms use the `1 + w` convention and the final norm uses `w`. Weightless norms use torch RMSNorm. The query scale still follows the query norm. The MLP uses Halo's fused SiLU product, and layers with rotary embeddings use an out-of-place Triton rotation.
 
 ## Parallelism
 

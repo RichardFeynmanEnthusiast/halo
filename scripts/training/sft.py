@@ -75,8 +75,10 @@ from halo.models.attention.tree import (
     resolve_tree_full_form,
     resolve_tree_plan_options,
 )
+from halo.models.families.muse_glimmer import glimmer_text_load
+from halo.models.gradient_checkpointing_plan import uniform_pretokenized_row_length
 from halo.runtime.collectives import barrier
-from halo.runtime.consensus import agree_probe_across_ranks
+from halo.runtime.consensus import agree_probe_across_ranks, rank_max
 from halo.runtime.ranks import is_global_main_process
 from halo.trainers.sft import DistributedSFTTrainer
 from halo.trainers.sft_rules import (
@@ -292,8 +294,9 @@ def _prepare_vlm_data(
 
 
 def main():
+    provided_fields: set[str] = set()
     args, sft_config, model_config, dist_args = parse_script_args(
-        SFTScriptArguments, SFTConfig, ModelArguments, ParallelismArguments
+        SFTScriptArguments, SFTConfig, ModelArguments, ParallelismArguments, provided_fields=provided_fields
     )
 
     reject_unsupported_sft_data_options(sft_config, dist_args)
@@ -426,16 +429,23 @@ def main():
             model_config, sft_config, packing=_packs_rows(sft_config, metadata), **rows_plan
         ).attn_default
 
-    policy = load_policy_model(
-        context,
-        sft_config,
-        model_config,
-        args,
+    with glimmer_text_load(
         vlm_run=is_vlm,
-        attn_default=attn_default,
-        init_from_scratch=dist_args.init_from_scratch,
-        mtp_head=args.mtp_head_request,
-    )
+        save_strategy=sft_config.save_strategy,
+        use_peft=model_config.use_peft,
+        target_modules=model_config.lora_target_modules,
+        modules_to_save=model_config.lora_modules_to_save,
+    ):
+        policy = load_policy_model(
+            context,
+            sft_config,
+            model_config,
+            args,
+            vlm_run=is_vlm,
+            attn_default=attn_default,
+            init_from_scratch=dist_args.init_from_scratch,
+            mtp_head=args.mtp_head_request,
+        )
     model = policy.model
     if is_vlm:
         mark_processor_rendered_rows(policy.tokenizer)
@@ -503,14 +513,39 @@ def main():
             "generate_eval_examples skipped: %s.",
             "not supported for VLM datasets" if is_vlm else "a pre-processed dataset carries no raw prompts",
         )
+    packed_rows = _packs_rows(sft_config, metadata)
+    auto_candidate = (
+        model.config.model_type == "muse_glimmer"
+        and "gradient_checkpointing_plan" not in provided_fields
+        and parallelism_config.stage_world_size == 1
+        and not parallelism_config.has_custom_parallelism
+        and sft_config.gradient_checkpointing
+        and not sft_config.deepspeed
+        and not sft_config.fsdp
+        and sft_config.n_gpu <= 1
+        and not sft_config.padding_free
+        and args.mtp_head_request is None
+        and not args.tree_packing
+        and not packed_rows
+    )
+    uniform_length = None
+    if metadata is not None and not is_vlm and (auto_candidate or args.gradient_checkpointing_plan == "auto"):
+        replicas = 1 if dataset_presharded else parallelism_config.data_parallel_size
+        full_batches = 2 * sft_config.per_device_train_batch_size * sft_config.gradient_accumulation_steps * replicas
+        local_length = uniform_pretokenized_row_length(train_dataset) if len(train_dataset) >= full_batches else None
+        max_length, negative_min_length = rank_max([local_length or 0, -(local_length or 0)])
+        if max_length and max_length == -negative_min_length:
+            uniform_length = max_length
     callbacks = configure_balancing_and_build_callbacks(
         args,
         sft_config,
         model,
         context,
         generate_callback=generate_callback,
-        packed_rows=_packs_rows(sft_config, metadata),
+        packed_rows=packed_rows,
         multimodal_rows=is_vlm,
+        uniform_row_length=uniform_length,
+        automatic_checkpointing=auto_candidate and uniform_length is not None,
     )
     if token_run:
         callbacks.append(TokenMixCheckpointCallback(token_mix.fingerprint()))
