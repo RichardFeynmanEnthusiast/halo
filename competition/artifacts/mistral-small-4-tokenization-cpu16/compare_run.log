@@ -2,8 +2,8 @@ $ df -h /scratch /tmp /dev/shm
 Filesystem      Size  Used Avail Use% Mounted on
 -               382G     0  382G   0% /__modal/volumes/vo-BvEjon21w23xfXfwbaBvd1
 none            512G     0  512G   0% /
-none            882G     0  882G   0% /dev/shm
-$ git clone --quiet --branch opt/mistral-tokenization /tmp/halo-opt-mistral-inputs/repo.bundle /tmp/halo-opt-mistral-vld5zgbh/repo
+none            445G     0  445G   0% /dev/shm
+$ git clone --quiet --branch opt/mistral-tokenization /tmp/halo-opt-mistral-inputs/repo.bundle /tmp/halo-opt-mistral-gk3555cx/repo
 $ git merge-base --is-ancestor db5cca3f2f529557a50dc9c76d116469dfbbdb32 HEAD
 $ git diff --exit-code db5cca3f2f529557a50dc9c76d116469dfbbdb32 -- scripts/benchmarks/reference/ .github/sensitive-paths pyproject.toml uv.lock
 $ python scripts/benchmarks/reference/compare.py run mistral-small-4-tokenization-cpu16 --base db5cca3f2f529557a50dc9c76d116469dfbbdb32 --root /scratch/ref
@@ -11,11 +11,9 @@ $ python scripts/benchmarks/reference/compare.py run mistral-small-4-tokenizatio
 [compare] mistral-small-4-tokenization-cpu16: 6 measured launches and 2 discarded warm-up launches, each a cold tokenization run over the whole sample on 16 pinned CPUs. A launch an earlier run of the same base, head and kit finished is read back.
 
 [1AFetching 11 files:   0%|          | 0/11 [00:00<?, ?it/s]
-[1AFetching 11 files:   9%|▉         | 1/11 [00:00<00:02,  4.68it/s]
-[1AFetching 11 files:  45%|████▌     | 5/11 [00:00<00:00, 16.93it/s]
-[1AFetching 11 files:  73%|███████▎  | 8/11 [00:00<00:00, 21.16it/s]
-[1AFetching 11 files: 100%|██████████| 11/11 [00:00<00:00, 19.13it/s]
-[1AFetching 11 files: 100%|██████████| 11/11 [00:00<00:00, 17.60it/s]
+[1AFetching 11 files:   9%|▉         | 1/11 [00:00<00:01,  5.03it/s]
+[1AFetching 11 files:  73%|███████▎  | 8/11 [00:00<00:00, 30.70it/s]
+[1AFetching 11 files: 100%|██████████| 11/11 [00:00<00:00, 26.91it/s]
 [compare] mistral-small-4-tokenization-cpu16 whole sample head in /scratch/ref/results/mistral-small-4-tokenization-cpu16/sample/warm-up-head
 [compare] mistral-small-4-tokenization-cpu16 whole sample base in /scratch/ref/results/mistral-small-4-tokenization-cpu16/sample/warm-up-base
 [compare] mistral-small-4-tokenization-cpu16 whole sample base in /scratch/ref/results/mistral-small-4-tokenization-cpu16/sample/base-1
@@ -24,9 +22,9 @@ $ python scripts/benchmarks/reference/compare.py run mistral-small-4-tokenizatio
 [compare] mistral-small-4-tokenization-cpu16 whole sample base in /scratch/ref/results/mistral-small-4-tokenization-cpu16/sample/base-2
 [compare] mistral-small-4-tokenization-cpu16 whole sample base in /scratch/ref/results/mistral-small-4-tokenization-cpu16/sample/base-3
 [compare] mistral-small-4-tokenization-cpu16 whole sample head in /scratch/ref/results/mistral-small-4-tokenization-cpu16/sample/head-3
-mistral-small-4-tokenization-cpu16: base db5cca3f2f52, head 57ca7d504d3c
+mistral-small-4-tokenization-cpu16: base db5cca3f2f52, head 912b0a8cf103
 CPU only: 16 map workers on CPUs 0-15
 point                   base text-tokens/s  head text-tokens/s  speedup  checks
-whole sample                   3,476,515.9         5,123,846.3    1.474  inputs ok, batch_digests ok, cold_launches ok, whole_launch ok
-gain (geometric mean over 1 of 1 points): 1.474 (+47.4%, 1 points outside noise)
+whole sample                   3,660,445.8         8,961,073.2    2.448  inputs ok, batch_digests ok, cold_launches ok, whole_launch ok
+gain (geometric mean over 1 of 1 points): 2.448 (+144.8%, 1 points outside noise)
 [compare] wrote /scratch/ref/results/mistral-small-4-tokenization-cpu16/result.json
