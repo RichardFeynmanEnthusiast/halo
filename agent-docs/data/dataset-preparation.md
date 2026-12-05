@@ -265,12 +265,18 @@ A second run to an output exits before the input loads while another bakes it wi
 (the lock sits beside the scratch directory). Bakes of one output from hosts with different caches are not
 serialized.
 
-A single local Parquet file loads directly into memory. Offline raw text using the standard Hugging Face fast
-tokenizer call is split into consecutive shards by text byte length. Each worker loads the same Rust tokenizer
-snapshot and writes token IDs and masks to an Arrow stream. The parent memory-maps the streams in input order.
-The worker count follows `--num_proc` or its `HALO_DATASET_NUM_PROC` default, capped at the CPUs available to the
-process. The streams use `/dev/shm` when it has space for the projected data and otherwise use the system temporary
-directory. Their files are unlinked after the parent maps them.
+For a single local Parquet file without `--test_size`, the offline tool reads the row count and column names from
+the footer first. For raw text with a compatible local Hugging Face fast tokenizer, it reads only `--text_field`
+while loading the Rust tokenizer. This path uses forked workers on Linux when the parent has one Python thread,
+CUDA is uninitialized, and the bake has more than one worker. Workers inherit the tokenizer, write batches to
+shared memory, and spill to the system temporary directory if a buffer fills. The parent assembles the batches in
+input order.
+
+The other compatible Hugging Face fast tokenizer path starts separate workers with `posix_spawn` and splits the
+input into consecutive shards by text byte length. Each worker loads the Rust tokenizer snapshot and writes an
+Arrow stream. The parent memory-maps the streams in input order and unlinks their files. The streams use `/dev/shm`
+when it has space for the data and the system temporary directory otherwise. Both paths cap `--num_proc` or its
+`HALO_DATASET_NUM_PROC` default at the CPUs available to the process.
 
 Map-based tokenize, filter, label and pack steps write to a scratch directory under `HF_DATASETS_CACHE`.
 The tool deletes it at the end of the bake. The directory is named after `--output`, so a rerun to the same

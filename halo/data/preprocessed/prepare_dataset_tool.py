@@ -14,21 +14,33 @@ from datasets import Dataset, DatasetDict
 from filelock import FileLock, Timeout
 from huggingface_hub import HfApi, upload_folder
 from huggingface_hub.errors import EntryNotFoundError, RepositoryNotFoundError
-from transformers import AutoConfig, AutoProcessor, AutoTokenizer, PreTrainedTokenizer
+from transformers import AutoConfig, AutoProcessor, PreTrainedTokenizerBase
 
 from halo.checkpoint.atomic import DISPLACED_SUFFIX, clear_staging_path
 from halo.data.collators.collator_rules import reject_unpackable_family
 from halo.data.conversation import TEMPLATE_COLUMN_KNOBS
 from halo.data.pipeline.coordinated_map import dataset_num_proc_override, ensure_cache_dir, scratch_dataset_maps
+from halo.data.preprocessed.local_tokenizer import (
+    LocalTokenizer,
+    apply_tokenizer_overrides,
+    load_preparation_tokenizer,
+)
 from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.preprocessed.preparation import preprocess_dataset
 from halo.data.render_columns import reject_missing_render_column
 from halo.data.sources.loading import load_dataset_from_source, split_train_test
-from halo.data.sources.paths import EVAL_SPLIT_NAMES, METADATA_FILE, parse_dataset_destination, parse_s3_uri
+from halo.data.sources.local_parquet import LocalParquetDataset, is_local_parquet_file
+from halo.data.sources.paths import (
+    EVAL_SPLIT_NAMES,
+    METADATA_FILE,
+    parse_dataset_destination,
+    parse_dataset_source,
+    parse_s3_uri,
+)
 from halo.data.sources.s3_client import S3Client
 from halo.data.vlm_render import apply_image_pixel_bounds
 from halo.hardware import available_cpu_count
-from halo.model_loading.tokenizer_setup import adopt_tokenizer_chat_template, resolve_tokenizer, set_run_chat_template
+from halo.model_loading.tokenizer_setup import adopt_tokenizer_chat_template, resolve_tokenizer
 
 logger = logging.getLogger(__name__)
 
@@ -66,27 +78,11 @@ def bake_num_proc() -> int:
     return override if override is not None else max(1, available_cpu_count() - _BAKE_RESERVED_CPUS)
 
 
-def apply_tokenizer_overrides(tokenizer, config: PreprocessingConfig) -> None:
-    """Apply recorded pad/eos/bos/chat-template overrides, then guarantee a pad token; both load paths share it."""
-    if config.pad_token:
-        tokenizer.pad_token = config.pad_token
-    if config.eos_token:
-        tokenizer.eos_token = config.eos_token
-    if config.bos_token:
-        tokenizer.bos_token = config.bos_token
-    if config.chat_template:
-        set_run_chat_template(tokenizer, config.chat_template)
-
-    if tokenizer.pad_token is None:
-        tokenizer.pad_token = tokenizer.eos_token
-
-
-def load_tokenizer(config: PreprocessingConfig) -> PreTrainedTokenizer:
+def load_tokenizer(config: PreprocessingConfig) -> PreTrainedTokenizerBase:
     logger.info(f"Loading tokenizer from {config.model_name_or_path}")
-    tokenizer = AutoTokenizer.from_pretrained(config.model_name_or_path, trust_remote_code=config.trust_remote_code)
-    apply_tokenizer_overrides(tokenizer, config)
-
-    logger.info(f"Tokenizer vocab size: {len(tokenizer)}")
+    tokenizer = load_preparation_tokenizer(config)
+    if not isinstance(tokenizer, LocalTokenizer):
+        logger.info(f"Tokenizer vocab size: {len(tokenizer)}")
     logger.info(f"Pad token: {tokenizer.pad_token}")
     logger.info(f"EOS token: {tokenizer.eos_token}")
 
@@ -111,7 +107,11 @@ def load_input_dataset(args: PrepareDatasetArguments) -> DatasetDict:
     """A DatasetDict with a ``train`` split, its test split cut by ``test_size`` when set."""
     logger.info(f"Loading dataset from {args.input}")
 
-    dataset = load_dataset_from_source(args.input, keep_local_parquet_in_memory=True)
+    source_type, _, key = parse_dataset_source(args.input)
+    if args.test_size is None and source_type == "local" and is_local_parquet_file(key):
+        dataset = DatasetDict({"train": LocalParquetDataset(key, args.input)})
+    else:
+        dataset = load_dataset_from_source(args.input, keep_local_parquet_in_memory=True)
 
     if isinstance(dataset, Dataset):
         if args.test_size:

@@ -7,8 +7,10 @@ import uuid
 from collections.abc import Callable
 from typing import Any
 
+import pyarrow as pa
 import torch
-from datasets import Dataset, Features
+from datasets import Dataset, Features, Split
+from datasets.table import InMemoryTable
 from jinja2 import TemplateError
 from PIL import UnidentifiedImageError
 from PIL.Image import DecompressionBombError
@@ -34,8 +36,15 @@ from halo.data.pipeline.rejected_rows import is_valid_example, report_rejected_r
 from halo.data.pipeline.text_rows import build_chat_row_processor, build_text_row_processor, text_render_kwargs
 from halo.data.pipeline.text_tokenizer_worker import TEXT_TOKEN_SCHEMA
 from halo.data.pipeline.vlm_rows import build_vlm_history
+from halo.data.preprocessed.local_tokenizer import LocalTokenizer
 from halo.data.preprocessed.metadata import PreprocessingConfig
-from halo.data.preprocessed.text_tokenization import build_tokenized_text_table
+from halo.data.preprocessed.text_tokenization import (
+    build_forked_text_table,
+    build_tokenized_text_table,
+    open_parquet_text,
+    supports_text_fork,
+)
+from halo.data.sources.local_parquet import LocalParquetDataset
 from halo.data.turn_markers import resolve_eos_token_ids, tokenize_response_template
 from halo.data.vlm_render import (
     VLM_GRID_COLUMNS,
@@ -184,24 +193,16 @@ def _supports_text_workers(tokenizer: PreTrainedTokenizer) -> bool:
     )
 
 
-def _tokenize_text_in_memory(
-    dataset: Dataset, tokenizer: PreTrainedTokenizer, config: PreprocessingConfig, split_name: str
-) -> Dataset:
-    """Encode and filter raw text in order, with the same Arrow types as the dataset map writer."""
-    source = dataset.select_columns([config.text_field]).with_format("arrow")[:]
+def _resolve_text_workers(config: PreprocessingConfig) -> int:
     workers = config.num_proc or dataset_num_proc_override() or resolve_map_num_proc(None)
-    eos_id = tokenizer.eos_token_id if config.append_eos else None
-    cap = None if config.pack_sequences else config.max_length - int(eos_id is not None)
-    table = build_tokenized_text_table(
-        source[config.text_field],
-        tokenizer.backend_tokenizer,
-        workers=max(1, min(workers, available_cpu_count())),
-        cap=cap,
-        eos_id=eos_id,
-        split_special_tokens=tokenizer.split_special_tokens,
-    )
+    return max(1, min(workers, available_cpu_count()))
+
+
+def _wrap_tokenized_text(
+    table: pa.Table, original_len: int, source_split, config: PreprocessingConfig, split_name: str
+) -> Dataset:
     _report_tokenization_rejections(
-        len(dataset),
+        original_len,
         table.num_rows,
         config,
         split_name,
@@ -210,7 +211,57 @@ def _tokenize_text_in_memory(
         context=f"tokenization of '{split_name}' (rows over max_length={config.max_length})",
     )
     # The bake never reuses this intermediate. A unique fingerprint avoids reserializing the token buffers.
-    return Dataset(table, split=dataset.split, fingerprint=uuid.uuid4().hex)
+    return Dataset(InMemoryTable(table), split=source_split, fingerprint=uuid.uuid4().hex)
+
+
+def _text_cap(config: PreprocessingConfig, eos_id: int | None) -> int | None:
+    return None if config.pack_sequences else config.max_length - int(eos_id is not None)
+
+
+def _tokenize_text_in_memory(
+    dataset: Dataset, tokenizer: PreTrainedTokenizer, config: PreprocessingConfig, split_name: str
+) -> Dataset:
+    """Encode and filter raw text in order, with the same Arrow types as the dataset map writer."""
+    source = dataset.select_columns([config.text_field]).with_format("arrow")[:]
+    eos_id = tokenizer.eos_token_id if config.append_eos else None
+    table = build_tokenized_text_table(
+        source[config.text_field],
+        tokenizer.backend_tokenizer,
+        workers=_resolve_text_workers(config),
+        cap=_text_cap(config, eos_id),
+        eos_id=eos_id,
+        split_special_tokens=tokenizer.split_special_tokens,
+    )
+    return _wrap_tokenized_text(table, len(dataset), dataset.split, config, split_name)
+
+
+def _tokenize_local_parquet(
+    dataset: LocalParquetDataset, tokenizer: LocalTokenizer, config: PreprocessingConfig, split_name: str
+) -> Dataset | None:
+    workers = _resolve_text_workers(config)
+    if not (supports_text_fork(workers) and not torch.cuda.is_initialized() and tokenizer.supports_raw_tokenizer):
+        return None
+    with open_parquet_text(dataset._halo_parquet_path, config.text_field) as reading:
+        backend = Tokenizer.from_file(str(tokenizer.tokenizer_json_path))
+    texts = reading.result()
+    if len(texts) != len(dataset):
+        raise ValueError(f"{dataset._halo_parquet_path} changed its row count after its footer was read")
+    if not supports_text_fork(workers) or torch.cuda.is_initialized() or not tokenizer.verify_raw_tokenizer(backend):
+        return None
+    eos_id = tokenizer.resolve_eos_token_id(backend) if config.append_eos else None
+    if config.append_eos and tokenizer.eos_token is not None and eos_id is None:
+        return None
+    table = build_forked_text_table(
+        texts,
+        backend,
+        workers=workers,
+        cap=_text_cap(config, eos_id),
+        eos_id=eos_id,
+        split_special_tokens=tokenizer.split_special_tokens,
+    )
+    if table is not None:
+        return _wrap_tokenized_text(table, len(dataset), Split.TRAIN, config, split_name)
+    return None
 
 
 def _reject_fully_masked_labels(tokenized: Dataset, split_name: str) -> None:
@@ -305,21 +356,34 @@ def tokenize_dataset(
     """Input_ids and attention_mask, plus labels under ``train_on_completions_only``; resolves unset terminators.
     Refuses ``reasoning_effort_field`` under a template that renders no level, as run setup does, since a run training
     the baked rows renders none of them."""
+    logger.info(f"Tokenizing {split_name} split ({len(dataset)} examples)...")
+    raw_text = (
+        config.mode == "text"
+        and config.tokenizer_backend == "hf"
+        and bool(len(dataset))
+        and config.text_field in dataset.column_names
+        and not set(TEXT_TOKEN_SCHEMA.names).intersection(dataset.column_names)
+    )
+    if (
+        raw_text
+        and not config.reasoning_effort_field
+        and isinstance(tokenizer, LocalTokenizer)
+        and isinstance(dataset, LocalParquetDataset)
+        and not dataset.is_materialized
+    ):
+        tokenized = _tokenize_local_parquet(dataset, tokenizer, config, split_name)
+        if tokenized is not None:
+            return tokenized
+
+    if isinstance(tokenizer, LocalTokenizer):
+        tokenizer = tokenizer.materialize()
+    if isinstance(dataset, LocalParquetDataset):
+        dataset = dataset.materialize()
     reject_unrendered_reasoning_effort(tokenizer, config.reasoning_effort_field)
     tokenizer = resolve_tokenizer_backend(tokenizer, config.tokenizer_backend)
     if config.mode != "text" and eos_token_ids is None:
         eos_token_ids = resolve_label_eos_token_ids(config, tokenizer)
-
-    logger.info(f"Tokenizing {split_name} split ({len(dataset)} examples)...")
-    if (
-        config.mode == "text"
-        and config.tokenizer_backend == "hf"
-        and _supports_text_workers(tokenizer)
-        and len(dataset)
-        and dataset.format["type"] is None
-        and config.text_field in dataset.column_names
-        and not set(TEXT_TOKEN_SCHEMA.names).intersection(dataset.column_names)
-    ):
+    if raw_text and _supports_text_workers(tokenizer) and dataset.format["type"] is None:
         tokenized = _tokenize_text_in_memory(dataset, tokenizer, config, split_name)
     else:
         tokenized = coordinated_map(
@@ -466,6 +530,8 @@ def tokenize_vlm_dataset(
 ) -> Dataset:
     """Input_ids with expanded placeholders, attention_mask, labels, fp16 ``pixel_values`` and their patch grid;
     resolves unset terminators."""
+    if isinstance(dataset, LocalParquetDataset):
+        dataset = dataset.materialize()
     unrendered = [knob for knob in (*TEMPLATE_COLUMN_KNOBS, "interleaved_thinking") if getattr(config, knob)]
     if unrendered:
         raise NotImplementedError(
