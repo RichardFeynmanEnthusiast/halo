@@ -10,7 +10,7 @@ import signal
 import sys
 from array import array
 from bisect import bisect_right
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import Future
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
@@ -18,6 +18,7 @@ from pathlib import Path
 from struct import Struct
 from tempfile import TemporaryDirectory
 from threading import Thread, active_count
+from typing import Any
 
 import numpy as np
 import pyarrow as pa
@@ -27,12 +28,25 @@ from tokenizers import Tokenizer
 
 from halo.data.pipeline.text_tokenizer_worker import TEXT_TOKEN_SCHEMA, finish_text_ids
 
+try:
+    import gigatoken
+except ImportError:
+    gigatoken = None
+
 _WORKER_SCRIPT = Path(__file__).resolve().parents[1] / "pipeline" / "text_tokenizer_worker.py"
-_FORK_BATCH_ROWS = 64
+_FORK_BATCH_ROWS = 256
 _BATCH_PIPE_BYTES = 32768
 _BATCH_ID = Struct("=I")
 _BATCH_SLOT = Struct("=IqII")
 _INT32_BYTES = 4
+_MAX_INT32 = int(np.iinfo(np.int32).max)
+_MAX_SPECIAL_PROBES = 8
+_CORPUS_PROBE_CHARS = 256
+_EQUIVALENCE_PROBES = (
+    "The quick brown fox jumps over the lazy dog. 12345",
+    "Ünïcodé — em—dashes… “quotes” and emoji 🚀🔥",
+    "def f(x):\n\treturn x * 2  # comment\n\n\n   trailing   spaces   ",
+)
 
 
 @dataclass(frozen=True)
@@ -56,28 +70,110 @@ class _ForkBatches:
     starts: list[int]
     batch_rows: int
     tokenizer: Tokenizer
+    gigatoken_encoder: Any | None
     cap: int | None
     eos_id: int | None
     split_special_tokens: bool
 
 
 @contextmanager
-def open_parquet_text(path: str, column: str) -> Iterator[Future[pa.ChunkedArray]]:
-    """Start a one-column read whose thread joins at context exit."""
-    result: Future[pa.ChunkedArray] = Future()
+def _run_in_thread(fn: Callable[..., Any], *args: Any) -> Iterator[Future[Any]]:
+    result: Future[Any] = Future()
 
-    def read() -> None:
+    def run() -> None:
         try:
-            result.set_result(pq.read_table(path, columns=[column], memory_map=True, use_threads=False)[column])
+            result.set_result(fn(*args))
         except BaseException as exc:
             result.set_exception(exc)
 
-    reader = Thread(target=read)
-    reader.start()
+    worker = Thread(target=run)
+    worker.start()
     try:
         yield result
     finally:
-        reader.join()
+        worker.join()
+
+
+def _read_parquet_column(path: str, column: str) -> pa.ChunkedArray:
+    return pq.read_table(path, columns=[column], memory_map=True, use_threads=False)[column]
+
+
+@contextmanager
+def open_parquet_text(path: str, column: str) -> Iterator[Future[pa.ChunkedArray]]:
+    """Start a one-column read whose thread joins at context exit."""
+    with _run_in_thread(_read_parquet_column, path, column) as result:
+        yield result
+
+
+@contextmanager
+def open_raw_tokenizer(path: str) -> Iterator[Future[Tokenizer]]:
+    """Load a local ``tokenizer.json`` on a helper thread that joins at context exit."""
+    with _run_in_thread(Tokenizer.from_file, path) as result:
+        yield result
+
+
+def find_gigatoken_encoder(tokenizer_json_path: Path, *, split_special_tokens: bool) -> Any | None:
+    """Load a raw ``gigatoken.Tokenizer`` when installed and compatible with special-token matching."""
+    if gigatoken is None or split_special_tokens:
+        return None
+    try:
+        return gigatoken.Tokenizer(str(tokenizer_json_path))
+    except Exception:
+        return None
+
+
+def _gigatoken_arrays(encoded: Any) -> tuple[np.ndarray, np.ndarray]:
+    layout = encoded.layout
+    offsets, content = layout.offsets, layout.content
+    raw_offsets = offsets.data if hasattr(offsets, "data") else np.asarray(offsets, dtype=np.int64)
+    raw_content = content.data if hasattr(content, "data") else np.asarray(content)
+    return np.asarray(raw_offsets, dtype=np.int64), raw_content
+
+
+def _as_int32_tokens(raw_content: np.ndarray) -> np.ndarray:
+    if raw_content.dtype == np.uint32:
+        return raw_content.view(np.int32)
+    return np.asarray(raw_content, dtype=np.int32)
+
+
+def _first_nonempty_sample(texts: pa.ChunkedArray) -> str | None:
+    if not (pa.types.is_string(texts.type) or pa.types.is_large_string(texts.type)):
+        return None
+    for chunk in texts.chunks:
+        for index in range(min(len(chunk), 64)):
+            value = chunk[index].as_py()
+            if value:
+                return value[:_CORPUS_PROBE_CHARS]
+    return None
+
+
+def supports_gigatoken_encoder(gigatoken_encoder: Any, backend: Tokenizer, texts: pa.ChunkedArray) -> bool:
+    """Check that ``gigatoken_encoder`` emits the exact raw token IDs of ``backend`` on probes."""
+    if backend.get_vocab_size(with_added_tokens=True) > _MAX_INT32:
+        return False
+    probes = list(_EQUIVALENCE_PROBES)
+    added = backend.get_added_tokens_decoder()
+    specials = [added[key].content for key in sorted(added) if added[key].special]
+    if specials:
+        probes.append(" text between ".join(specials[:_MAX_SPECIAL_PROBES]))
+    sample = _first_nonempty_sample(texts)
+    if sample is not None:
+        probes.append(sample)
+    backend.no_truncation()
+    backend.no_padding()
+    backend.encode_special_tokens = False
+    try:
+        raw_offsets, raw_content = _gigatoken_arrays(gigatoken_encoder.encode_batch(probes, parallel=False))
+    except Exception:
+        return False
+    if len(raw_offsets) != len(probes) + 1:
+        return False
+    content_i32 = _as_int32_tokens(raw_content)
+    expected = backend.encode_batch_fast(probes, add_special_tokens=False)
+    return all(
+        content_i32[int(raw_offsets[index]) : int(raw_offsets[index + 1])].tolist() == encoding.ids
+        for index, encoding in enumerate(expected)
+    )
 
 
 def supports_text_fork(workers: int) -> bool:
@@ -112,6 +208,140 @@ def _read_text_batch(chunks: list[_Utf8Chunk], starts: list[int], start: int, en
     return texts
 
 
+def _allocate_batch_words(arena: mmap.mmap, cursor: int, words: int) -> tuple[np.ndarray, int, int | None]:
+    size = words * _INT32_BYTES
+    if cursor + size <= len(arena):
+        return np.frombuffer(arena, dtype=np.int32, count=words, offset=cursor), cursor + size, cursor
+    return np.empty(words, dtype=np.int32), cursor, None
+
+
+def _spill_batch_bytes(spill_path: Path, payload: memoryview) -> int:
+    with spill_path.open("ab") as spill:
+        position = -1 - spill.tell()
+        spill.write(payload)
+    return position
+
+
+def _finish_batch_buffer(
+    dst: np.ndarray, cursor: int, position: int | None, spill_path: Path, tokens: int, rows: int
+) -> tuple[int, int, int, int]:
+    if position is None:
+        position = _spill_batch_bytes(spill_path, memoryview(dst).cast("B"))
+    return cursor, position, tokens, rows
+
+
+def _write_gigatoken_batch(
+    texts: list[str],
+    encoder: Any,
+    cap: int | None,
+    eos_id: int | None,
+    arena: mmap.mmap,
+    cursor: int,
+    spill_path: Path,
+) -> tuple[int, int, int, int]:
+    raw_offsets, raw_content = _gigatoken_arrays(encoder.encode_batch(texts, parallel=False))
+    n_in = len(raw_offsets) - 1
+    if n_in <= 0:
+        return cursor, 0, 0, 0
+    content_i32 = _as_int32_tokens(raw_content)
+    starts = raw_offsets[:-1]
+    lengths = raw_offsets[1:] - starts
+    if cap is None or int(lengths.max()) <= cap:
+        base = int(raw_offsets[0])
+        raw_tokens = int(raw_offsets[n_in]) - base
+        if eos_id is not None:
+            total_tokens = raw_tokens + n_in
+            dst, cursor, position = _allocate_batch_words(arena, cursor, n_in + 1 + total_tokens)
+            offs, ids = dst[: n_in + 1], dst[n_in + 1 :]
+            offs[:] = raw_offsets - base + np.arange(n_in + 1, dtype=np.int64)
+            if raw_tokens == 0:
+                ids.fill(eos_id)
+            else:
+                ends = offs[1:] - 1
+                mask = np.ones(total_tokens, dtype=bool)
+                mask[ends] = False
+                ids[mask] = content_i32[base : base + raw_tokens]
+                ids[ends] = eos_id
+            return _finish_batch_buffer(dst, cursor, position, spill_path, total_tokens, n_in)
+
+        kept_lens = lengths[lengths > 0]
+        n_out = len(kept_lens)
+        if n_out == 0:
+            return cursor, 0, 0, 0
+        dst, cursor, position = _allocate_batch_words(arena, cursor, n_out + 1 + raw_tokens)
+        offs = dst[: n_out + 1]
+        offs[0] = 0
+        np.cumsum(kept_lens, dtype=np.int32, out=offs[1:])
+        dst[n_out + 1 :] = content_i32[base : base + raw_tokens]
+        return _finish_batch_buffer(dst, cursor, position, spill_path, raw_tokens, n_out)
+
+    kept = np.minimum(lengths, cap)
+    final = kept + int(eos_id is not None)
+    if eos_id is None:
+        valid = final > 0
+        starts, kept, final = starts[valid], kept[valid], final[valid]
+    n_out = len(final)
+    if n_out == 0:
+        return cursor, 0, 0, 0
+    total_tokens = int(final.sum())
+    dst, cursor, position = _allocate_batch_words(arena, cursor, n_out + 1 + total_tokens)
+    offs, ids = dst[: n_out + 1], dst[n_out + 1 :]
+    offs[0] = 0
+    np.cumsum(final, dtype=np.int32, out=offs[1:])
+    nonempty = kept > 0
+    if np.any(nonempty):
+        s_nz, k_nz = starts[nonempty], kept[nonempty]
+        m_kept = int(k_nz.sum())
+        steps = np.ones(m_kept, dtype=np.int64)
+        steps[0] = s_nz[0]
+        if len(s_nz) > 1:
+            steps[np.cumsum(k_nz)[:-1]] = s_nz[1:] - (s_nz[:-1] + k_nz[:-1] - 1)
+        gathered = content_i32[np.cumsum(steps)]
+        if eos_id is None:
+            ids[:] = gathered
+        else:
+            ends = offs[1:] - 1
+            mask = np.ones(total_tokens, dtype=bool)
+            mask[ends] = False
+            ids[mask] = gathered
+            ids[ends] = eos_id
+    elif eos_id is not None:
+        ids.fill(eos_id)
+    return _finish_batch_buffer(dst, cursor, position, spill_path, total_tokens, n_out)
+
+
+def _write_tokenizers_batch(
+    texts: list[str],
+    tokenizer: Tokenizer,
+    cap: int | None,
+    eos_id: int | None,
+    arena: mmap.mmap,
+    cursor: int,
+    spill_path: Path,
+) -> tuple[int, int, int, int]:
+    offsets, ids = array("i", [0]), array("i")
+    for encoding in tokenizer.encode_batch_fast(texts, add_special_tokens=False):
+        row = finish_text_ids(encoding.ids, cap, eos_id)
+        if row:
+            ids.fromlist(row)
+            offsets.append(len(ids))
+    rows = len(offsets) - 1
+    if not rows:
+        return cursor, 0, 0, 0
+    offset_bytes, token_bytes = memoryview(offsets).cast("B"), memoryview(ids).cast("B")
+    size = offset_bytes.nbytes + token_bytes.nbytes
+    if cursor + size <= len(arena):
+        position = cursor
+        arena[cursor : cursor + offset_bytes.nbytes] = offset_bytes
+        arena[cursor + offset_bytes.nbytes : cursor + size] = token_bytes
+        return cursor + size, position, len(ids), rows
+    with spill_path.open("ab") as spill:
+        position = -1 - spill.tell()
+        spill.write(offset_bytes)
+        spill.write(token_bytes)
+    return cursor, position, len(ids), rows
+
+
 def _encode_fork_batches(
     worker: int,
     work: int,
@@ -122,10 +352,12 @@ def _encode_fork_batches(
 ) -> None:
     os.environ["RAYON_NUM_THREADS"] = "1"
     os.environ["TOKENIZERS_PARALLELISM"] = "false"
+    gigatoken_encoder = batches.gigatoken_encoder
     tokenizer = batches.tokenizer
-    tokenizer.no_truncation()
-    tokenizer.no_padding()
-    tokenizer.encode_special_tokens = batches.split_special_tokens
+    if gigatoken_encoder is None:
+        tokenizer.no_truncation()
+        tokenizer.no_padding()
+        tokenizer.encode_special_tokens = batches.split_special_tokens
     cursor = 0
     while True:
         try:
@@ -138,27 +370,18 @@ def _encode_fork_batches(
         start = batch_id * batches.batch_rows
         end = min(start + batches.batch_rows, batches.starts[-1])
         texts = _read_text_batch(batches.chunks, batches.starts, start, end)
-        offsets, ids = array("i", [0]), array("i")
-        for encoding in tokenizer.encode_batch_fast(texts, add_special_tokens=False):
-            row = finish_text_ids(encoding.ids, batches.cap, batches.eos_id)
-            if row:
-                ids.fromlist(row)
-                offsets.append(len(ids))
-
-        offset_bytes, token_bytes = memoryview(offsets).cast("B"), memoryview(ids).cast("B")
-        size = offset_bytes.nbytes + token_bytes.nbytes
-        if cursor + size <= len(arena):
-            position = cursor
-            arena[cursor : cursor + offset_bytes.nbytes] = offset_bytes
-            arena[cursor + offset_bytes.nbytes : cursor + size] = token_bytes
-            cursor += size
+        if not texts:
+            position, tokens, rows = 0, 0, 0
+        elif gigatoken_encoder is not None:
+            cursor, position, tokens, rows = _write_gigatoken_batch(
+                texts, gigatoken_encoder, batches.cap, batches.eos_id, arena, cursor, spill_path
+            )
         else:
-            with spill_path.open("ab") as spill:
-                position = -1 - spill.tell()
-                spill.write(offset_bytes)
-                spill.write(token_bytes)
+            cursor, position, tokens, rows = _write_tokenizers_batch(
+                texts, tokenizer, batches.cap, batches.eos_id, arena, cursor, spill_path
+            )
         # A zero worker tag marks an unwritten slot after all children exit.
-        _BATCH_SLOT.pack_into(slots, batch_id * _BATCH_SLOT.size, worker + 1, position, len(ids), len(offsets) - 1)
+        _BATCH_SLOT.pack_into(slots, batch_id * _BATCH_SLOT.size, worker + 1, position, tokens, rows)
 
 
 def _collect_fork_batches(arenas: list[mmap.mmap], slots: mmap.mmap, spill_paths: list[Path]) -> pa.Table:
@@ -197,11 +420,22 @@ def _collect_fork_batches(arenas: list[mmap.mmap], slots: mmap.mmap, spill_paths
     return pa.Table.from_batches(batches, schema=TEXT_TOKEN_SCHEMA)
 
 
+def _reap_workers(pending: Iterable[int]) -> None:
+    """Kill unfinished workers and reap every child still owned by this operation."""
+    for pid in pending:
+        with suppress(ChildProcessError):
+            if os.waitpid(pid, os.WNOHANG)[0] == 0:
+                with suppress(ProcessLookupError):
+                    os.kill(pid, signal.SIGKILL)
+                os.waitpid(pid, 0)
+
+
 def _run_fork_workers(
     arenas: list[mmap.mmap], slots: mmap.mmap, spill_paths: list[Path], work: int, batches: _ForkBatches
 ) -> None:
     pending = set()
-    gc.freeze()
+    gc_enabled = gc.isenabled()
+    gc.disable()
     try:
         for worker, (arena, spill_path) in enumerate(zip(arenas, spill_paths, strict=True)):
             pid = os.fork()
@@ -226,7 +460,8 @@ def _run_fork_workers(
         try:
             _reap_workers(pending)
         finally:
-            gc.unfreeze()
+            if gc_enabled:
+                gc.enable()
 
 
 def _fit_pipe_capacity(fd: int) -> int:
@@ -265,6 +500,7 @@ def build_forked_text_table(
     cap: int | None,
     eos_id: int | None,
     split_special_tokens: bool,
+    gigatoken_encoder: Any | None = None,
 ) -> pa.Table | None:
     """Encode local UTF-8 text in shared buffers, or leave unsupported Arrow types to the caller."""
     if not (pa.types.is_string(texts.type) or pa.types.is_large_string(texts.type)):
@@ -278,7 +514,9 @@ def build_forked_text_table(
         arena_size = _INT32_BYTES * (2 * (total_bytes + len(texts)) // workers + num_batches)
         flags = mmap.MAP_SHARED | mmap.MAP_ANONYMOUS
         arenas = [mmap.mmap(-1, arena_size, flags=flags) for _ in range(workers)]
-        batches = _ForkBatches(chunks, starts, batch_rows, tokenizer, cap, eos_id, split_special_tokens)
+        batches = _ForkBatches(
+            chunks, starts, batch_rows, tokenizer, gigatoken_encoder, cap, eos_id, split_special_tokens
+        )
         with (
             mmap.mmap(-1, num_batches * _BATCH_SLOT.size, flags=flags) as slots,
             TemporaryDirectory(prefix="halo-text-") as directory,
@@ -310,16 +548,6 @@ def _text_shards(texts: pa.ChunkedArray, workers: int):
         end = max(start + 1, min(int(end), rows - workers + index + 1))
         yield texts.slice(start, end - start)
         start = end
-
-
-def _reap_workers(pending: Iterable[int]) -> None:
-    """Kill unfinished workers and reap every child still owned by this operation."""
-    for pid in pending:
-        with suppress(ChildProcessError):
-            if os.waitpid(pid, os.WNOHANG)[0] == 0:
-                with suppress(ProcessLookupError):
-                    os.kill(pid, signal.SIGKILL)
-                os.waitpid(pid, 0)
 
 
 def _encode_text_shards(

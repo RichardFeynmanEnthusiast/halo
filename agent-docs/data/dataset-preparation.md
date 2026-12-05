@@ -267,10 +267,11 @@ serialized.
 
 For a single local Parquet file without `--test_size`, the offline tool reads the row count and column names from
 the footer first. For raw text with a compatible local Hugging Face fast tokenizer, it reads only `--text_field`
-while loading the Rust tokenizer. This path uses forked workers on Linux when the parent has one Python thread,
-CUDA is uninitialized, and the bake has more than one worker. Workers inherit the tokenizer, write batches to
-shared memory, and spill to the system temporary directory if a buffer fills. The parent assembles the batches in
-input order.
+while loading the Rust tokenizer (using `gigatoken` directly on `tokenizer.json` when installed and probe-equivalent
+to `tokenizers`, falling back to `tokenizers` otherwise). This path uses forked workers on Linux when the parent has
+one Python thread, CUDA is uninitialized, and the bake has more than one worker. Workers inherit the tokenizer, write
+batches to shared memory, and spill to the system temporary directory if a buffer fills. The parent assembles the
+batches in input order.
 
 The other compatible Hugging Face fast tokenizer path starts separate workers with `posix_spawn` and splits the
 input into consecutive shards by text byte length. Each worker loads the Rust tokenizer snapshot and writes an

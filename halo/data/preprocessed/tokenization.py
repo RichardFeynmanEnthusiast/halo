@@ -41,7 +41,10 @@ from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.preprocessed.text_tokenization import (
     build_forked_text_table,
     build_tokenized_text_table,
+    find_gigatoken_encoder,
     open_parquet_text,
+    open_raw_tokenizer,
+    supports_gigatoken_encoder,
     supports_text_fork,
 )
 from halo.data.sources.local_parquet import LocalParquetDataset
@@ -241,9 +244,16 @@ def _tokenize_local_parquet(
     workers = _resolve_text_workers(config)
     if not (supports_text_fork(workers) and not torch.cuda.is_initialized() and tokenizer.supports_raw_tokenizer):
         return None
-    with open_parquet_text(dataset._halo_parquet_path, config.text_field) as reading:
-        backend = Tokenizer.from_file(str(tokenizer.tokenizer_json_path))
+    json_path = str(tokenizer.tokenizer_json_path)
+    with (
+        open_parquet_text(dataset._halo_parquet_path, config.text_field) as reading,
+        open_raw_tokenizer(json_path) as raw_loading,
+    ):
+        gigatoken_encoder = find_gigatoken_encoder(
+            tokenizer.tokenizer_json_path, split_special_tokens=tokenizer.split_special_tokens
+        )
     texts = reading.result()
+    backend = raw_loading.result()
     if len(texts) != len(dataset):
         raise ValueError(f"{dataset._halo_parquet_path} changed its row count after its footer was read")
     if not supports_text_fork(workers) or torch.cuda.is_initialized() or not tokenizer.verify_raw_tokenizer(backend):
@@ -251,6 +261,8 @@ def _tokenize_local_parquet(
     eos_id = tokenizer.resolve_eos_token_id(backend) if config.append_eos else None
     if config.append_eos and tokenizer.eos_token is not None and eos_id is None:
         return None
+    if gigatoken_encoder is not None and not supports_gigatoken_encoder(gigatoken_encoder, backend, texts):
+        gigatoken_encoder = None
     table = build_forked_text_table(
         texts,
         backend,
@@ -258,6 +270,7 @@ def _tokenize_local_parquet(
         cap=_text_cap(config, eos_id),
         eos_id=eos_id,
         split_special_tokens=tokenizer.split_special_tokens,
+        gigatoken_encoder=gigatoken_encoder,
     )
     if table is not None:
         return _wrap_tokenized_text(table, len(dataset), Split.TRAIN, config, split_name)
