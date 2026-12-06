@@ -344,7 +344,7 @@ def build_parquet_row_windows(pages: ParquetTextPages, window_rows: int) -> tupl
 def scan_parquet_text_pages(parquet_path: str | Path, text_field: str) -> ParquetTextPages | None:
     """Index every dictionary and data page of a flat non-null UTF-8 column, or ``None`` on unsupported layout."""
     try:
-        pf = pq.ParquetFile(parquet_path)
+        pf = pq.ParquetFile(parquet_path, memory_map=True)
     except (OSError, ValueError, pa.ArrowInvalid):
         return None
     meta = pf.metadata
@@ -486,6 +486,26 @@ def scan_parquet_text_pages(parquet_path: str | Path, text_field: str) -> Parque
         return None
 
 
+def _unpack_plain_bytes(
+    raw_bytes: bytes, pos: int, row_start: int, row_end: int, *, keep_empty: bool = False
+) -> list[str]:
+    unpack_u32 = _U32.unpack_from
+    for _ in range(row_start):
+        (slen,) = unpack_u32(raw_bytes, pos)
+        pos += 4 + slen
+    texts: list[str] = []
+    append = texts.append
+    for _ in range(row_end - row_start):
+        (slen,) = unpack_u32(raw_bytes, pos)
+        pos += 4
+        if slen:
+            append(raw_bytes[pos : pos + slen].decode("utf-8"))
+            pos += slen
+        elif keep_empty:
+            append("")
+    return texts
+
+
 def _unpack_plain_strings(
     buf: memoryview, pos: int, row_start: int, row_end: int, *, keep_empty: bool = False
 ) -> list[str]:
@@ -584,12 +604,16 @@ def decode_parquet_page(
                 raw = cache.last_raw_buffer
             elif compression == "SNAPPY":
                 assert cache.codec is not None
-                raw = cache.codec.decompress(mv[poff : poff + pcomp], decompressed_size=puncomp)
+                decompressed = cache.codec.decompress(mv[poff : poff + pcomp], decompressed_size=puncomp)
+                raw = decompressed.to_pybytes() if page.encoding == _PLAIN_ENCODING else decompressed
                 if row_start > 0 or row_end < page.num_values:
                     cache.last_page_index = page_idx
                     cache.last_raw_buffer = raw
             else:
-                raw = mv[poff : poff + pcomp]
+                raw = bytes(mv[poff : poff + pcomp]) if page.encoding == _PLAIN_ENCODING else mv[poff : poff + pcomp]
+            if isinstance(raw, bytes):
+                dpos = (4 + _U32.unpack_from(raw, 0)[0]) if pages.max_def_level > 0 else 0
+                return _unpack_plain_bytes(raw, dpos, row_start, row_end)
             with memoryview(raw) as pmv:
                 dpos = (4 + _U32.unpack_from(pmv, 0)[0]) if pages.max_def_level > 0 else 0
                 if page.encoding == _PLAIN_ENCODING:
@@ -603,12 +627,16 @@ def decode_parquet_page(
             raw = cache.last_raw_buffer
         elif page.is_compressed and compression == "SNAPPY":
             assert cache.codec is not None
-            raw = cache.codec.decompress(mv[poff + skip : poff + pcomp], decompressed_size=puncomp - skip)
+            decompressed = cache.codec.decompress(mv[poff + skip : poff + pcomp], decompressed_size=puncomp - skip)
+            raw = decompressed.to_pybytes() if page.encoding == _PLAIN_ENCODING else decompressed
             if row_start > 0 or row_end < page.num_values:
                 cache.last_page_index = page_idx
                 cache.last_raw_buffer = raw
         else:
-            raw = mv[poff + skip : poff + pcomp]
+            sliced = mv[poff + skip : poff + pcomp]
+            raw = bytes(sliced) if page.encoding == _PLAIN_ENCODING else sliced
+        if isinstance(raw, bytes):
+            return _unpack_plain_bytes(raw, 0, row_start, row_end)
         with memoryview(raw) as pmv:
             if page.encoding == _PLAIN_ENCODING:
                 return _unpack_plain_strings(pmv, 0, row_start, row_end)

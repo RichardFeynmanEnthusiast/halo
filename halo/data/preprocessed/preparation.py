@@ -5,7 +5,7 @@ import os
 from dataclasses import asdict
 from typing import Any
 
-from datasets import Dataset, DatasetDict
+from datasets import Dataset, DatasetDict, load_from_disk
 
 from halo.data.chat_render import resolve_final_turn_closers
 from halo.data.pipeline.coordinated_map import coordinated_pack, is_scratch_map_scope, resolve_map_num_proc
@@ -197,6 +197,8 @@ def preprocess_dataset(
     tokenizer_or_processor: Any,
     config: PreprocessingConfig,
     output_dir: str | None = None,
+    *,
+    return_datasets: bool = True,
 ) -> dict[str, Any]:
     """Returns the baked ``train``/``test`` splits, ``metadata`` and, when sharded, ``shard_indices``."""
     _reject_unconsumed_image_columns(dataset, config)
@@ -225,8 +227,8 @@ def preprocess_dataset(
         and train_data is not None
         and is_scratch_map_scope()
     ):
-        baked_train = bake_packed_parquet_split_to_disk(train_data, tokenizer, config, output_dir, "train")
-        if baked_train is not None:
+        baked_rows = bake_packed_parquet_split_to_disk(train_data, tokenizer, config, output_dir, "train")
+        if baked_rows is not None:
             metadata = PreprocessedDatasetMetadata(
                 model_name=config.model_name_or_path,
                 tokenizer_vocab_size=len(tokenizer),
@@ -240,12 +242,13 @@ def preprocess_dataset(
                 is_vlm=False,
                 has_pixel_values=False,
                 num_shards=1,
-                total_train_examples=len(baked_train),
+                total_train_examples=baked_rows,
                 total_test_examples=0,
                 config=asdict(config),
             )
             write_stamped_sidecar(os.path.join(output_dir, METADATA_FILE), metadata)
             logger.info(f"Saved metadata to {os.path.join(output_dir, METADATA_FILE)}")
+            baked_train = load_from_disk(output_dir)["train"] if return_datasets else None
             return {"train": baked_train, "test": None, "metadata": metadata}
 
     # Before any tokenization pass: the set reads the model config, and an unreadable one would surface only later.

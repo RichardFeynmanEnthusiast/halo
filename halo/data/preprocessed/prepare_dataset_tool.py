@@ -9,6 +9,7 @@ import shutil
 import sys
 from dataclasses import dataclass, field
 
+import torch.distributed as dist
 from accelerate import PartialState
 from datasets import Dataset, DatasetDict
 from filelock import FileLock, Timeout
@@ -46,8 +47,38 @@ logger = logging.getLogger(__name__)
 
 # CPUs the bake's default worker count leaves to the tool's own process and the host.
 _BAKE_RESERVED_CPUS = 2
+_DEFAULT_PARTIAL_STATE = PartialState
+_DISTRIBUTED_LAUNCH_ENV_VARS = (
+    "LOCAL_RANK",
+    "WORLD_SIZE",
+    "RANK",
+    "PMI_SIZE",
+    "OMPI_COMM_WORLD_SIZE",
+    "MV2_COMM_WORLD_SIZE",
+    "ACCELERATE_USE_SAGEMAKER",
+    "TPU_NAME",
+    "XRT_TPU_CONFIG",
+)
 
 _raw_text_load_override: bool | None = None
+
+
+def _require_single_process_launch() -> None:
+    """Reject multi-rank launches without probing CUDA or ``nvidia-smi`` on standalone invocations."""
+    if (
+        PartialState is _DEFAULT_PARTIAL_STATE
+        and not PartialState._shared_state
+        and not (dist.is_available() and dist.is_initialized())
+        and not any(os.environ.get(name) for name in _DISTRIBUTED_LAUNCH_ENV_VARS)
+    ):
+        return
+    state = PartialState()
+    if state.num_processes > 1:
+        # The publish does not coordinate: every rank would push one artifact to one S3 key, directory or Hub repo.
+        sys.exit(
+            f"prepare_dataset.py is a single-process tool but was launched with {state.num_processes} "
+            "processes. Launch it with plain python, not torchrun/accelerate."
+        )
 
 
 @dataclass
@@ -286,9 +317,14 @@ def bake(
     logger.info(f"Processing dataset into {output_dir}")
     shutil.rmtree(scratch, ignore_errors=True)
     with scratch_dataset_maps(scratch):
-        metadata = preprocess_dataset(
-            dataset=dataset, tokenizer_or_processor=tokenizer_or_processor, config=config, output_dir=output_dir
-        )["metadata"]
+        result = preprocess_dataset(
+            dataset=dataset,
+            tokenizer_or_processor=tokenizer_or_processor,
+            config=config,
+            output_dir=output_dir,
+            return_datasets=False,
+        )
+        metadata = result["metadata"]
 
     logger.info("=" * 60)
     logger.info("Preprocessing Complete")
@@ -307,13 +343,7 @@ def bake(
 def run_dataset_preparation(args: PrepareDatasetArguments, config: PreprocessingConfig) -> None:
     """Refused under a multi-process launch and while another run bakes the same output; a dry run stops after the
     summary. The destination is checked before the input loads; a local output is baked beside it and swapped in."""
-    state = PartialState()
-    if state.num_processes > 1:
-        # The publish does not coordinate: every rank would push one artifact to one S3 key, directory or Hub repo.
-        sys.exit(
-            f"prepare_dataset.py is a single-process tool but was launched with {state.num_processes} "
-            "processes. Launch it with plain python, not torchrun/accelerate."
-        )
+    _require_single_process_launch()
 
     # Output-side classification: a bare "org/name" stays local; only an explicit hf:// uploads.
     output_type, output_bucket, output_key = parse_dataset_destination(args.output)

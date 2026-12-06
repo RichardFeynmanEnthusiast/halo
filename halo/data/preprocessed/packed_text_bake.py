@@ -6,6 +6,7 @@ import json
 import logging
 import mmap
 import os
+import shutil
 import signal
 import sys
 import uuid
@@ -17,14 +18,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from struct import Struct
 from tempfile import TemporaryDirectory
-from threading import active_count
+from threading import Thread, active_count
 from typing import Any
 
 import numpy as np
 import pyarrow as pa
-import torch
 from datasets import Dataset, DatasetInfo, Features, Sequence, Split, Value
-from datasets.table import InMemoryTable, MemoryMappedTable
+from datasets.table import InMemoryTable
 from tokenizers import Tokenizer
 
 from halo.data.pipeline.coordinated_map import PACK_BATCH_ROWS, resolve_map_num_proc
@@ -58,8 +58,10 @@ _DIRECT_GIGATOKEN_MIN_BYTES = 1 << 20
 _INT32_BYTES = 4
 _MAX_INT32 = int(np.iinfo(np.int32).max)
 _MAX_SPECIAL_PROBES = 8
+_INITIAL_SCRATCH_WORDS = 1_572_864
 _U32 = Struct("<I")
 _TASK_ID = Struct("=I")
+_WORKER_RESULT = Struct("=II")
 _PACKED_SLOT = Struct("=IqIII")
 _TOKEN_SLOT = Struct("=IqII")
 _EQUIVALENCE_PROBES = (
@@ -213,8 +215,8 @@ def supports_gigatoken_encoder(gigatoken_encoder: Any, backend: Tokenizer, sampl
 
 
 def supports_text_fork(workers: int) -> bool:
-    """Fork multiple workers only on Linux from a single-threaded Python parent without initialized CUDA."""
-    return sys.platform == "linux" and workers > 1 and active_count() == 1 and not torch.cuda.is_initialized()
+    """Fork multiple workers only on Linux and from a single Python thread."""
+    return sys.platform == "linux" and workers > 1 and active_count() == 1
 
 
 @contextmanager
@@ -242,15 +244,21 @@ def _resolve_raw_encoder_spec(
     config: PreprocessingConfig,
     *,
     truncate: bool,
+    preloaded_gigatoken: Any | None = None,
+    preinspected_header: tuple[dict[str, Any], dict[int, Any], int | None] | None = None,
 ) -> _WorkerEncoderSpec | None:
     if not tokenizer.supports_raw_tokenizer:
         return None
     json_path = tokenizer.tokenizer_json_path
-    inspected = tokenizer.inspect_raw_tokenizer_header()
+    inspected = tokenizer.inspect_raw_tokenizer_header() if preinspected_header is None else preinspected_header
     gigatoken_encoder = (
-        find_gigatoken_encoder(json_path, split_special_tokens=tokenizer.split_special_tokens)
-        if config.tokenizer_backend in ("hf", "gigatoken")
-        else None
+        preloaded_gigatoken
+        if preloaded_gigatoken is not None
+        else (
+            find_gigatoken_encoder(json_path, split_special_tokens=tokenizer.split_special_tokens)
+            if config.tokenizer_backend in ("hf", "gigatoken")
+            else None
+        )
     )
     if (
         gigatoken_encoder is not None
@@ -363,20 +371,17 @@ def _encode_flat_tokens(texts: list[str], spec: _WorkerEncoderSpec) -> tuple[np.
     )
 
 
-def _pack_bfd_window_into_arena(
+def _pack_bfd_into_words(
     raw_offsets: np.ndarray,
     content_i32: np.ndarray,
     seq_length: int,
     eos_id: int,
-    arena: mmap.mmap,
-    cursor: int,
-    arena_end: int,
-    spill_path: Path,
-) -> tuple[int, int, int, int, int]:
-    """Pack one ``PACK_BATCH_ROWS`` window with exact TRL BFD order directly into ``arena``."""
+    alloc_fn: Callable[[int], tuple[np.ndarray, int, int | None]],
+) -> tuple[np.ndarray | None, int, int | None, int, int, int]:
+    """Pack one ``PACK_BATCH_ROWS`` window with exact TRL BFD order into the buffer returned by ``alloc_fn``."""
     n_docs = len(raw_offsets) - 1
     if n_docs <= 0:
-        return cursor, 0, 0, 0, 0
+        return None, 0, 0, 0, 0, 0
 
     base = int(raw_offsets[0])
     rel_starts = raw_offsets[:-1] - base
@@ -420,7 +425,7 @@ def _pack_bfd_window_into_arena(
     bin_doc_counts = [len(doc_ids) for doc_ids in bins_ids]
 
     words = (num_bins + 1) + total_tokens + (num_bins + 1) + n_docs
-    dst, cursor, position = _allocate_arena_words(arena, cursor, arena_end, words)
+    dst, cursor, position = alloc_fn(words)
 
     p0 = num_bins + 1
     p1 = p0 + total_tokens
@@ -454,9 +459,123 @@ def _pack_bfd_window_into_arena(
             flat_ids[write_pos : write_pos + seq_length] = src[s_off : s_off + seq_length]
             write_pos += seq_length
 
+    return dst, cursor, position, num_bins, total_tokens, n_docs
+
+
+def _pack_bfd_window_into_arena(
+    raw_offsets: np.ndarray,
+    content_i32: np.ndarray,
+    seq_length: int,
+    eos_id: int,
+    arena: mmap.mmap,
+    cursor: int,
+    arena_end: int,
+    spill_path: Path,
+) -> tuple[int, int, int, int, int]:
+    """Pack one ``PACK_BATCH_ROWS`` window with exact TRL BFD order directly into ``arena``."""
+    dst, cursor, position, num_bins, total_tokens, n_docs = _pack_bfd_into_words(
+        raw_offsets,
+        content_i32,
+        seq_length,
+        eos_id,
+        lambda words: _allocate_arena_words(arena, cursor, arena_end, words),
+    )
+    if dst is None:
+        return cursor, 0, 0, 0, 0
     if position is None:
         position = _spill_words(dst, spill_path)
     return cursor, position, num_bins, total_tokens, n_docs
+
+
+def _pack_bfd_window_to_batch(
+    raw_offsets: np.ndarray,
+    content_i32: np.ndarray,
+    seq_length: int,
+    eos_id: int,
+    scratch: np.ndarray,
+    schema: pa.Schema,
+) -> tuple[pa.RecordBatch | None, np.ndarray, int]:
+    """Pack one ``PACK_BATCH_ROWS`` window into reusable ``scratch`` and wrap as a zero-copy ``RecordBatch``."""
+    holder = [scratch]
+
+    def alloc_scratch(words: int) -> tuple[np.ndarray, int, int]:
+        buf = holder[0]
+        if len(buf) < words:
+            buf = np.empty(max(words, len(buf) * 2), dtype=np.int32)
+            holder[0] = buf
+        return buf[:words], words, 0
+
+    dst, _, _, num_bins, total_tokens, num_docs = _pack_bfd_into_words(
+        raw_offsets, content_i32, seq_length, eos_id, alloc_scratch
+    )
+    scratch = holder[0]
+    if dst is None or num_bins == 0:
+        return None, scratch, 0
+
+    b_id_offs = (num_bins + 1) * _INT32_BYTES
+    b_id_vals = total_tokens * _INT32_BYTES
+    b_seq_offs = (num_bins + 1) * _INT32_BYTES
+    b_seq_vals = num_docs * _INT32_BYTES
+
+    raw_buf = pa.py_buffer(dst)
+    id_vals = pa.Array.from_buffers(pa.int32(), total_tokens, [None, raw_buf.slice(b_id_offs, b_id_vals)])
+    seq_vals = pa.Array.from_buffers(
+        pa.int32(), num_docs, [None, raw_buf.slice(b_id_offs + b_id_vals + b_seq_offs, b_seq_vals)]
+    )
+    id_col = pa.ListArray.from_buffers(
+        _LIST_INT32_TYPE, num_bins, [None, raw_buf.slice(0, b_id_offs)], children=[id_vals]
+    )
+    seq_col = pa.ListArray.from_buffers(
+        _LIST_INT32_TYPE, num_bins, [None, raw_buf.slice(b_id_offs + b_id_vals, b_seq_offs)], children=[seq_vals]
+    )
+    return pa.RecordBatch.from_arrays([id_col, seq_col], schema=schema), scratch, num_bins
+
+
+def _partition_contiguous_windows(windows: tuple[ParquetRowWindow, ...], workers: int) -> list[tuple[int, int]]:
+    """Split ``0..len(windows)`` into ``min(workers, len(windows))`` non-empty contiguous byte-balanced spans."""
+    total = len(windows)
+    count = min(max(1, workers), total)
+    if count == 1:
+        return [(0, total)]
+    weights = [max(1, win.estimated_bytes) for win in windows]
+    low, high = max(weights), sum(weights)
+    while low < high:
+        mid = (low + high) // 2
+        spans_used = 1
+        acc = 0
+        for weight in weights:
+            if acc + weight > mid:
+                spans_used += 1
+                acc = weight
+            else:
+                acc += weight
+        if spans_used <= count:
+            high = mid
+        else:
+            low = mid + 1
+
+    reversed_spans: list[tuple[int, int]] = []
+    end = total
+    rem = count - 1
+    acc = 0
+    for idx in range(total - 1, -1, -1):
+        weight = weights[idx]
+        if idx < rem or (acc > 0 and acc + weight > low and idx >= rem):
+            reversed_spans.append((idx + 1, end))
+            end = idx + 1
+            rem -= 1
+            acc = weight
+        else:
+            acc += weight
+            if idx == rem and rem > 0:
+                reversed_spans.append((idx, end))
+                end = idx
+                rem -= 1
+                acc = 0
+    if end > 0:
+        reversed_spans.append((0, end))
+    reversed_spans.reverse()
+    return reversed_spans
 
 
 def _write_tokenized_slice_into_arena(
@@ -652,61 +771,6 @@ def _run_fork_worker_pool(
     return _U32.unpack_from(arena, 0)[0] == 0
 
 
-def _stream_packed_batches_to_ipc(
-    arena: mmap.mmap,
-    num_windows: int,
-    spill_paths: list[Path],
-    arrow_path: str,
-    schema: pa.Schema,
-) -> int:
-    """Write packed windows ``0..num_windows-1`` directly to ``arrow_path`` as zero-copy ``RecordBatch``es."""
-    with (
-        memoryview(arena) as full_view,
-        full_view[_HEADER_BYTES : _HEADER_BYTES + num_windows * _PACKED_SLOT.size] as slot_view,
-    ):
-        slots = list(_PACKED_SLOT.iter_unpack(slot_view))
-
-    total_packed_rows = 0
-    for worker_tag, _, num_bins, _, _ in slots:
-        if not worker_tag:
-            raise RuntimeError("A packed text worker left a window unfinished")
-        total_packed_rows += num_bins
-    if total_packed_rows == 0:
-        raise ValueError("Cannot pack the train split: it has no rows.")
-
-    arena_buffer = pa.py_buffer(arena)
-    spills: dict[int, pa.Buffer] = {}
-    with pa.OSFile(arrow_path, "wb") as sink, pa.ipc.new_stream(sink, schema) as writer:
-        for worker_tag, position, num_bins, total_tokens, num_docs in slots:
-            if not num_bins:
-                continue
-            worker_idx = worker_tag - 1
-            buf = arena_buffer
-            if position < 0:
-                if worker_idx not in spills:
-                    with pa.memory_map(str(spill_paths[worker_idx])) as source:
-                        spills[worker_idx] = source.read_buffer()
-                buf = spills[worker_idx]
-                position = -1 - position
-
-            b_id_offs = (num_bins + 1) * _INT32_BYTES
-            b_id_vals = total_tokens * _INT32_BYTES
-            b_seq_offs = (num_bins + 1) * _INT32_BYTES
-            b_seq_vals = num_docs * _INT32_BYTES
-
-            id_offs_buf = buf.slice(position, b_id_offs)
-            id_vals_buf = buf.slice(position + b_id_offs, b_id_vals)
-            seq_offs_buf = buf.slice(position + b_id_offs + b_id_vals, b_seq_offs)
-            seq_vals_buf = buf.slice(position + b_id_offs + b_id_vals + b_seq_offs, b_seq_vals)
-
-            id_vals = pa.Array.from_buffers(pa.int32(), total_tokens, [None, id_vals_buf])
-            seq_vals = pa.Array.from_buffers(pa.int32(), num_docs, [None, seq_vals_buf])
-            id_col = pa.ListArray.from_buffers(_LIST_INT32_TYPE, num_bins, [None, id_offs_buf], children=[id_vals])
-            seq_col = pa.ListArray.from_buffers(_LIST_INT32_TYPE, num_bins, [None, seq_offs_buf], children=[seq_vals])
-            writer.write_batch(pa.RecordBatch.from_arrays([id_col, seq_col], schema=schema))
-    return total_packed_rows
-
-
 def _collect_packed_table_from_arena(arena: mmap.mmap, num_windows: int, spill_paths: list[Path]) -> pa.Table:
     """Build an in-memory ``pa.Table`` of zero-copy ``ListArray`` chunks over ``arena``."""
     with (
@@ -743,14 +807,16 @@ def _collect_packed_table_from_arena(arena: mmap.mmap, num_windows: int, spill_p
             pa.int32(), num_docs, [None, buf.slice(position + b_id_offs + b_id_vals + b_seq_offs, b_seq_vals)]
         )
         id_chunks.append(
-            pa.ListArray.from_buffers(_LIST_INT32_TYPE, num_bins, [None, buf.slice(position, b_id_offs)], [id_vals])
+            pa.ListArray.from_buffers(
+                _LIST_INT32_TYPE, num_bins, [None, buf.slice(position, b_id_offs)], children=[id_vals]
+            )
         )
         seq_chunks.append(
             pa.ListArray.from_buffers(
                 _LIST_INT32_TYPE,
                 num_bins,
                 [None, buf.slice(position + b_id_offs + b_id_vals, b_seq_offs)],
-                [seq_vals],
+                children=[seq_vals],
             )
         )
     if not id_chunks:
@@ -825,15 +891,125 @@ def _collect_tokenized_table_from_arena(
     return pa.Table.from_arrays([pa.chunked_array(id_chunks, type=_LIST_INT32_TYPE)], names=["input_ids"])
 
 
-def _execute_packed_parquet_windows(
+def _open_pages_and_encoder_spec(
+    parquet_path: str,
+    total_rows: int,
+    tokenizer: LocalTokenizer,
+    config: PreprocessingConfig,
+    *,
+    truncate: bool,
+    warm_vocab: bool,
+) -> tuple[ParquetTextPages | None, _WorkerEncoderSpec | None]:
+    """Overlap Parquet page indexing and vocab-size scan with ``gigatoken.Tokenizer`` Rust JSON loading."""
+    can_overlap_gigatoken = (
+        gigatoken is not None
+        and tokenizer.supports_raw_tokenizer
+        and not tokenizer.split_special_tokens
+        and config.tokenizer_backend in ("hf", "gigatoken")
+    )
+    pages_box: list[ParquetTextPages | None] = [None]
+    header_box: list[tuple[dict[str, Any], dict[int, Any], int | None] | None] = [None]
+    error_box: list[BaseException] = []
+
+    def run_side_prep() -> None:
+        try:
+            scanned = scan_parquet_text_pages(parquet_path, config.text_field)
+            pages_box[0] = scanned
+            if scanned is None:
+                return
+            inspected = tokenizer.inspect_raw_tokenizer_header()
+            header_box[0] = inspected
+            if warm_vocab and inspected is not None:
+                tokenizer.resolve_vocab_size()
+        except BaseException as exc:
+            error_box.append(exc)
+
+    preloaded_gt: Any | None = None
+    if can_overlap_gigatoken:
+        helper = Thread(target=run_side_prep)
+        helper.start()
+        try:
+            preloaded_gt = find_gigatoken_encoder(tokenizer.tokenizer_json_path, split_special_tokens=False)
+        finally:
+            helper.join()
+        if error_box:
+            if pages_box[0] is not None:
+                pages_box[0].close()
+            raise error_box[0]
+        pages = pages_box[0]
+    else:
+        pages = scan_parquet_text_pages(parquet_path, config.text_field)
+
+    if pages is None:
+        return None, None
+    try:
+        if pages.num_rows != total_rows:
+            raise ValueError(f"{parquet_path} changed its row count after its footer was read")
+        spec = _resolve_raw_encoder_spec(
+            tokenizer,
+            pages,
+            config,
+            truncate=truncate,
+            preloaded_gigatoken=preloaded_gt,
+            preinspected_header=header_box[0],
+        )
+        if spec is None:
+            pages.close()
+            return None, None
+        return pages, spec
+    except BaseException:
+        pages.close()
+        raise
+
+
+def _stream_worker_windows_to_arrow(
+    pages: ParquetTextPages,
+    windows: tuple[ParquetRowWindow, ...],
+    win_start: int,
+    win_end: int,
+    spec: _WorkerEncoderSpec,
+    arrow_path: str,
+    schema: pa.Schema,
+    status_map: mmap.mmap | None,
+) -> tuple[bool, int]:
+    """Decode, tokenize, BFD-pack, and stream ``windows[win_start:win_end]`` directly into ``arrow_path``."""
+    assert spec.eos_id is not None
+    cache = ParquetWorkerCache(dict_pages={})
+    scratch = np.empty(_INITIAL_SCRATCH_WORDS, dtype=np.int32)
+    packed_rows = 0
+    ok = True
+    with pa.OSFile(arrow_path, "wb") as sink, pa.ipc.new_stream(sink, schema) as writer:
+        for window_id in range(win_start, win_end):
+            if status_map is not None and _U32.unpack_from(status_map, 0)[0] != 0:
+                ok = False
+                break
+            win = windows[window_id]
+            texts = decode_parquet_slices(pages, win.slices, cache)
+            if len(texts) != win.expected_rows:
+                if status_map is not None:
+                    _U32.pack_into(status_map, 0, 1)
+                ok = False
+                break
+            raw_offsets, content_i32 = _encode_flat_tokens(texts, spec)
+            batch, scratch, num_bins = _pack_bfd_window_to_batch(
+                raw_offsets, content_i32, spec.max_length, spec.eos_id, scratch, schema
+            )
+            if batch is not None:
+                writer.write_batch(batch)
+                packed_rows += num_bins
+    if not ok:
+        Path(arrow_path).unlink(missing_ok=True)
+    return ok, packed_rows
+
+
+def _bake_packed_parquet_windows_to_disk(
     dataset: LocalParquetDataset,
     tokenizer: LocalTokenizer,
     config: PreprocessingConfig,
+    output_dir: str,
     split_name: str,
-    *,
-    output_dir: str | None,
-) -> Dataset | None:
-    """Run fused Parquet-page decode + tokenize + BFD pack; write directly to ``output_dir`` when given."""
+) -> int | None:
+    """Stream packed Parquet windows straight to ``output_dir/<split>/data-*-of-*.arrow`` across forked workers."""
     if (
         dataset.is_materialized
         or not config.append_eos
@@ -846,20 +1022,184 @@ def _execute_packed_parquet_windows(
     if total_rows == 0:
         raise ValueError(f"Cannot pack the {split_name} split: it has no rows.")
 
-    pages = scan_parquet_text_pages(dataset.parquet_path, config.text_field)
-    if pages is None:
+    pages, spec = _open_pages_and_encoder_spec(
+        dataset.parquet_path, total_rows, tokenizer, config, truncate=False, warm_vocab=True
+    )
+    if pages is None or spec is None:
+        return None
+
+    status_map: mmap.mmap | None = None
+    try:
+        if spec.eos_id is None:
+            return None
+        windows = build_parquet_row_windows(pages, PACK_BATCH_ROWS)
+        if not windows:
+            return None
+
+        workers = min(resolve_map_num_proc(config.num_proc), len(windows))
+        effective_workers = workers if (supports_text_fork(workers) and len(windows) > 1) else 1
+        spans = _partition_contiguous_windows(windows, effective_workers)
+        shard_count = len(spans)
+
+        split_dir = os.path.join(output_dir, split_name)
+        os.makedirs(split_dir, exist_ok=True)
+        filenames = [f"data-{idx:05d}-of-{shard_count:05d}.arrow" for idx in range(shard_count)]
+        arrow_paths = [os.path.join(split_dir, name) for name in filenames]
+        schema = _PACKED_INT32_FEATURES.arrow_schema
+        fingerprint = uuid.uuid4().hex[:16]
+        info = DatasetInfo(features=_PACKED_INT32_FEATURES)
+
+        op_label = f"[packing the {split_name} split] Main (rank 0)"
+        logger.info(f"Tokenizing {split_name} split ({total_rows} examples)...")
+        logger.info(f"{op_label}...")
+
+        if shard_count > 1:
+            status_bytes = _align_page(_HEADER_BYTES + shard_count * _WORKER_RESULT.size)
+            status_map = mmap.mmap(-1, status_bytes, flags=mmap.MAP_SHARED | mmap.MAP_ANONYMOUS)
+            pending: set[int] = set()
+            gc_enabled = gc.isenabled()
+            gc.disable()
+            try:
+                for worker_idx, (win_start, win_end) in enumerate(spans):
+                    pid = os.fork()
+                    if pid == 0:
+                        code = 1
+                        try:
+                            os.environ["RAYON_NUM_THREADS"] = "1"
+                            os.environ["TOKENIZERS_PARALLELISM"] = "false"
+                            _prepare_worker_encoder(spec)
+                            ok_worker, rows_worker = _stream_worker_windows_to_arrow(
+                                pages,
+                                windows,
+                                win_start,
+                                win_end,
+                                spec,
+                                arrow_paths[worker_idx],
+                                schema,
+                                status_map,
+                            )
+                            if ok_worker:
+                                _WORKER_RESULT.pack_into(
+                                    status_map, _HEADER_BYTES + worker_idx * _WORKER_RESULT.size, 1, rows_worker
+                                )
+                            code = 0
+                        except BaseException as exc:
+                            os.write(2, f"Packed text worker {worker_idx}: {type(exc).__name__}: {exc}\n".encode())
+                        finally:
+                            os._exit(code)
+                    pending.add(pid)
+
+                _warm_vocab_size(tokenizer)
+                info.write_to_directory(split_dir)
+                (Path(output_dir) / "dataset_dict.json").write_text(
+                    json.dumps({"splits": [split_name]}), encoding="utf-8"
+                )
+
+                for pid in tuple(pending):
+                    _, status = os.waitpid(pid, 0)
+                    pending.remove(pid)
+                    if status:
+                        raise RuntimeError(
+                            f"Packed text worker {pid} exited with status {os.waitstatus_to_exitcode(status)}"
+                        )
+            finally:
+                try:
+                    _reap_workers(pending)
+                finally:
+                    if gc_enabled:
+                        gc.enable()
+
+            if _U32.unpack_from(status_map, 0)[0] != 0:
+                shutil.rmtree(split_dir, ignore_errors=True)
+                (Path(output_dir) / "dataset_dict.json").unlink(missing_ok=True)
+                return None
+
+            total_packed_rows = 0
+            for worker_idx in range(shard_count):
+                done_tag, rows_worker = _WORKER_RESULT.unpack_from(
+                    status_map, _HEADER_BYTES + worker_idx * _WORKER_RESULT.size
+                )
+                if not done_tag:
+                    raise RuntimeError(f"Packed text worker {worker_idx} left its shard unfinished")
+                total_packed_rows += rows_worker
+        else:
+            with _single_thread_tokenizer_env():
+                _prepare_worker_encoder(spec)
+                ok_single, total_packed_rows = _stream_worker_windows_to_arrow(
+                    pages, windows, 0, len(windows), spec, arrow_paths[0], schema, None
+                )
+            if not ok_single:
+                shutil.rmtree(split_dir, ignore_errors=True)
+                return None
+            _warm_vocab_size(tokenizer)
+            info.write_to_directory(split_dir)
+            (Path(output_dir) / "dataset_dict.json").write_text(json.dumps({"splits": [split_name]}), encoding="utf-8")
+
+        if total_packed_rows == 0:
+            shutil.rmtree(split_dir, ignore_errors=True)
+            (Path(output_dir) / "dataset_dict.json").unlink(missing_ok=True)
+            raise ValueError(f"Cannot pack the {split_name} split: it has no rows.")
+
+        logger.info(f"{op_label} completed")
+        report_rejected_rows(
+            total_rows,
+            total_rows,
+            f"tokenization of '{split_name}' (rows over max_length={config.max_length})",
+        )
+        (Path(split_dir) / "state.json").write_text(
+            json.dumps(
+                {
+                    "_data_files": [{"filename": name} for name in filenames],
+                    "_fingerprint": fingerprint,
+                    "_format_columns": None,
+                    "_format_kwargs": {},
+                    "_format_type": None,
+                    "_output_all_columns": False,
+                    "_split": split_name,
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+        return total_packed_rows
+    finally:
+        pages.close()
+        if status_map is not None:
+            status_map.close()
+
+
+def _execute_packed_parquet_windows_in_memory(
+    dataset: LocalParquetDataset,
+    tokenizer: LocalTokenizer,
+    config: PreprocessingConfig,
+    split_name: str,
+) -> Dataset | None:
+    """Run fused Parquet-page decode + tokenize + BFD pack into an in-memory Arrow ``Dataset``."""
+    if (
+        dataset.is_materialized
+        or not config.append_eos
+        or config.packing_strategy != "bfd"
+        or config.train_on_completions_only
+    ):
+        return None
+
+    total_rows = len(dataset)
+    if total_rows == 0:
+        raise ValueError(f"Cannot pack the {split_name} split: it has no rows.")
+
+    pages, spec = _open_pages_and_encoder_spec(
+        dataset.parquet_path, total_rows, tokenizer, config, truncate=False, warm_vocab=True
+    )
+    if pages is None or spec is None:
         return None
 
     arena: mmap.mmap | None = None
     keep_arena_open = False
     try:
-        if pages.num_rows != total_rows:
-            raise ValueError(f"{dataset.parquet_path} changed its row count after its footer was read")
+        if spec.eos_id is None:
+            return None
         windows = build_parquet_row_windows(pages, PACK_BATCH_ROWS)
         if not windows:
-            return None
-        spec = _resolve_raw_encoder_spec(tokenizer, pages, config, truncate=False)
-        if spec is None or spec.eos_id is None:
             return None
 
         workers = min(resolve_map_num_proc(config.num_proc), len(windows))
@@ -954,48 +1294,13 @@ def _execute_packed_parquet_windows(
                 total_rows,
                 f"tokenization of '{split_name}' (rows over max_length={config.max_length})",
             )
-
-            if output_dir is None:
-                table = _collect_packed_table_from_arena(arena, len(windows), spills)
-                keep_arena_open = True
-                return Dataset(
-                    InMemoryTable(table),
-                    info=DatasetInfo(features=_PACKED_INT32_FEATURES),
-                    split=Split.TRAIN,
-                    fingerprint=uuid.uuid4().hex[:16],
-                )
-
-            split_dir = os.path.join(output_dir, split_name)
-            os.makedirs(split_dir, exist_ok=True)
-            arrow_filename = "data-00000-of-00001.arrow"
-            arrow_path = os.path.join(split_dir, arrow_filename)
-            schema = _PACKED_INT32_FEATURES.arrow_schema
-            _stream_packed_batches_to_ipc(arena, len(windows), spills, arrow_path, schema)
-
-            fingerprint = uuid.uuid4().hex[:16]
-            info = DatasetInfo(features=_PACKED_INT32_FEATURES)
-            info.write_to_directory(split_dir)
-            (Path(split_dir) / "state.json").write_text(
-                json.dumps(
-                    {
-                        "_data_files": [{"filename": arrow_filename}],
-                        "_fingerprint": fingerprint,
-                        "_format_columns": None,
-                        "_format_kwargs": {},
-                        "_format_type": None,
-                        "_output_all_columns": False,
-                        "_split": split_name,
-                    },
-                    indent=2,
-                ),
-                encoding="utf-8",
-            )
-            (Path(output_dir) / "dataset_dict.json").write_text(json.dumps({"splits": [split_name]}), encoding="utf-8")
+            table = _collect_packed_table_from_arena(arena, len(windows), spills)
+            keep_arena_open = True
             return Dataset(
-                MemoryMappedTable.from_file(arrow_path),
-                info=info,
+                InMemoryTable(table),
+                info=DatasetInfo(features=_PACKED_INT32_FEATURES),
                 split=Split(split_name),
-                fingerprint=fingerprint,
+                fingerprint=uuid.uuid4().hex[:16],
             )
     finally:
         pages.close()
@@ -1013,11 +1318,11 @@ def bake_packed_parquet_split_to_disk(
     config: PreprocessingConfig,
     output_dir: str,
     split_name: str = "train",
-) -> Dataset | None:
-    """Bake a single-shard packed ``mode='text'`` Parquet split straight to ``output_dir`` via zero-copy IPC stream."""
+) -> int | None:
+    """Bake a single-shard packed ``mode='text'`` Parquet split straight to ``output_dir``; return packed row count."""
     if not (isinstance(dataset, LocalParquetDataset) and isinstance(tokenizer, LocalTokenizer)):
         return None
-    return _execute_packed_parquet_windows(dataset, tokenizer, config, split_name, output_dir=output_dir)
+    return _bake_packed_parquet_windows_to_disk(dataset, tokenizer, config, output_dir, split_name)
 
 
 def bake_packed_parquet_split_in_memory(
@@ -1029,7 +1334,7 @@ def bake_packed_parquet_split_in_memory(
     """Bake a packed ``mode='text'`` Parquet split into a zero-copy in-memory ``Dataset``."""
     if not (isinstance(dataset, LocalParquetDataset) and isinstance(tokenizer, LocalTokenizer)):
         return None
-    return _execute_packed_parquet_windows(dataset, tokenizer, config, split_name, output_dir=None)
+    return _execute_packed_parquet_windows_in_memory(dataset, tokenizer, config, split_name)
 
 
 def tokenize_local_parquet_dataset(
@@ -1049,20 +1354,17 @@ def tokenize_local_parquet_dataset(
     if total_rows == 0:
         return None
 
-    pages = scan_parquet_text_pages(dataset.parquet_path, config.text_field)
-    if pages is None:
+    pages, spec = _open_pages_and_encoder_spec(
+        dataset.parquet_path, total_rows, tokenizer, config, truncate=not config.pack_sequences, warm_vocab=False
+    )
+    if pages is None or spec is None:
         return None
 
     arena: mmap.mmap | None = None
     keep_arena_open = False
     try:
-        if pages.num_rows != total_rows:
-            raise ValueError(f"{dataset.parquet_path} changed its row count after its footer was read")
         slices = pages.slices
         if not slices:
-            return None
-        spec = _resolve_raw_encoder_spec(tokenizer, pages, config, truncate=not config.pack_sequences)
-        if spec is None:
             return None
         cap = None if not spec.truncate else max(0, spec.max_length - int(spec.eos_id is not None))
         workers = min(resolve_map_num_proc(config.num_proc), len(slices))

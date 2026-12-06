@@ -228,9 +228,45 @@ def _verify_added_tokens(
     return True
 
 
+def _fast_bpe_vocab_size(raw_bytes: bytes, added: list[Any] | None = None) -> int | None:
+    """Decode only ``model.vocab`` and ``added_tokens``, skipping multi-MB ``merges`` arrays when present."""
+    model_pos = raw_bytes.find(b'"model"')
+    if model_pos < 0:
+        return None
+    vocab_pos = raw_bytes.find(b'"vocab"', model_pos)
+    merges_pos = raw_bytes.find(b'"merges"', vocab_pos if vocab_pos >= 0 else model_pos)
+    if vocab_pos < 0 or merges_pos <= vocab_pos:
+        return None
+    colon_pos = raw_bytes.find(b":", vocab_pos + 7, merges_pos)
+    brace_pos = raw_bytes.find(b"{", colon_pos + 1, merges_pos) if colon_pos >= 0 else -1
+    if brace_pos < 0:
+        return None
+    try:
+        decoder = json.JSONDecoder()
+        if added is None:
+            prefix_text = raw_bytes[:model_pos].decode("utf-8")
+            added_key = prefix_text.find('"added_tokens"')
+            if added_key >= 0:
+                bracket_pos = prefix_text.find("[", added_key + 14)
+                added = decoder.raw_decode(prefix_text, bracket_pos)[0] if bracket_pos >= 0 else []
+            else:
+                added = []
+        vocab, _ = decoder.raw_decode(raw_bytes[brace_pos:merges_pos].decode("utf-8"), 0)
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+        return None
+    if not isinstance(vocab, dict) or not isinstance(added, list):
+        return None
+    extra = sum(1 for entry in added if isinstance(entry, dict) and entry.get("content") not in vocab)
+    return len(vocab) + extra
+
+
 def _compute_raw_vocab_size(tokenizer_json_path: Path) -> int | None:
     try:
-        raw = json.loads(tokenizer_json_path.read_bytes())
+        raw_bytes = tokenizer_json_path.read_bytes()
+        fast = _fast_bpe_vocab_size(raw_bytes)
+        if fast is not None:
+            return fast
+        raw = json.loads(raw_bytes)
     except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         return None
     if not isinstance(raw, dict):
