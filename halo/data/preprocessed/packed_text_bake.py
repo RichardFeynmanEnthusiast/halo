@@ -18,7 +18,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from struct import Struct
 from tempfile import TemporaryDirectory
-from threading import Thread, active_count
+from threading import Thread, active_count, main_thread
+from threading import enumerate as enumerate_threads
 from typing import Any
 
 import numpy as np
@@ -214,9 +215,28 @@ def supports_gigatoken_encoder(gigatoken_encoder: Any, backend: Tokenizer, sampl
     )
 
 
+def _stop_idle_tqdm_monitors() -> None:
+    """Stop any idle ``tqdm.TMonitor`` daemon thread so ``os.fork()`` runs with a single Python thread."""
+    main = main_thread()
+    others = [th for th in enumerate_threads() if th is not main]
+    if not others or any(type(th).__name__ != "TMonitor" or not hasattr(th, "exit") for th in others):
+        return
+    if any(hasattr(th, "get_instances") and th.get_instances() for th in others):
+        return
+    for th in others:
+        th.exit()
+        tqdm_cls = getattr(th, "tqdm_cls", None)
+        if tqdm_cls is not None and getattr(tqdm_cls, "monitor", None) is th:
+            tqdm_cls.monitor = None
+
+
 def supports_text_fork(workers: int) -> bool:
     """Fork multiple workers only on Linux and from a single Python thread."""
-    return sys.platform == "linux" and workers > 1 and active_count() == 1
+    if sys.platform != "linux" or workers <= 1:
+        return False
+    if active_count() > 1:
+        _stop_idle_tqdm_monitors()
+    return active_count() == 1
 
 
 @contextmanager
