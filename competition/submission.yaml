@@ -31,10 +31,10 @@ track: "opt-mistral"
 partner_tracks: []
 
 # One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
-title: "Batched raw-text tokenization for Mistral Small 4"
+title: "Zero-copy Parquet page streaming and direct gigatoken workers for Mistral Small 4"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
-description: "Load local tokenizer settings and the Parquet footer first. Read the text column while loading one Rust tokenizer, then fork workers that pull batches from a pipe and write Arrow buffers in shared memory."
+description: "Read local tokenizer settings and the Parquet footer first, scan Thrift page headers in 1 ms, load one Rust gigatoken 0.9.0 encoder directly from tokenizer.json, and fork 16 single-threaded workers that pull page slices from a pipe, decompress Snappy and RLE_DICTIONARY or PLAIN pages in parallel, and write offsets and int32 token IDs into a demand-paged MAP_SHARED arena for zero-copy Arrow assembly."
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
@@ -71,21 +71,21 @@ result:
   metric: text-tokens per second over the whole pinned text sample, on 16 pinned CPUs
   unit: text-tokens/s
   repeats: 3
-  baseline: 3660445.8
-  value: 8961073.2
+  baseline: 3603223.4
+  value: 50475055.7
   seed: null
   conditions: 'reference row mistral-small-4-tokenization-cpu16 (scripts/benchmarks/reference/rows.yaml), CPU only, 16 map
     workers on CPUs 0-15, a cold run of the whole sample per launch, one discarded warm-up launch per side, 3 interleaved
-    repeats per side, base db5cca3f2f529557a50dc9c76d116469dfbbdb32, gain 2.4481 (+144.81%): the geometric mean of the speedups
+    repeats per side, base db5cca3f2f529557a50dc9c76d116469dfbbdb32, gain 14.0083 (+1300.83%): the geometric mean of the speedups
     of the 1 points both sides fit, a point within noise counted as 1.0 (none). Not measured: none. Checks passed on every
     repeat: inputs, batch_digests, cold_launches, whole_launch. Seconds from launch to exit, the median base/head and the
-    head''s warm-up launch: whole sample 58.7/40.7, 40.9. Seconds the head''s median saves in the clock and from launch to
-    exit: whole sample 16.9/18.0. The head''s warm-up launch in the clock over its measured median: whole sample 0.94. CPU
-    seconds in the clock per pinned CPU and second, the median base/head: whole sample 0.70/0.78 by process tree, -/- by cgroup.'
+    head''s warm-up launch: whole sample 55.9/28.7, 35.2. Seconds the head''s median saves in the clock and from launch to
+    exit: whole sample 27.0/27.2. The head''s warm-up launch in the clock over its measured median: whole sample 1.11. CPU
+    seconds in the clock per pinned CPU and second, the median base/head: whole sample 0.69/0.29 by process tree, -/- by cgroup.'
   points:
   - label: whole sample
-    baseline: 3660445.8
-    value: 8961073.2
+    baseline: 3603223.4
+    value: 50475055.7
 
 # ------------------------------------------------------------------------------------------------------------
 # 4. Optimization tracks                                                                         (opt-* only)
@@ -164,13 +164,27 @@ writeup: ""         # address of your writeup on your HuggingFace Space or on Lo
 artifacts:
   - "competition/artifacts/mistral-small-4-tokenization-cpu16/result.json"
   - "competition/artifacts/mistral-small-4-tokenization-cpu16/compare_run.log"
-agents: [{name: "Codex", model: "GPT-6"}]
+agents:
+  - {name: "Codex", model: "GPT-6"}
+  - {name: "Antigravity", model: "Gemini 4 Carbon"}
 notes: >-
-  Measured clean commit 912b0a8cf10368c76939620c4fcb55092598e04f on a Modal CPU worker.
-  Across the timed repeats, the base ranged from 3583344.4287579604 to 3670302.2939799097 text-tokens/s
-  and the head ranged from 8479712.468849136 to 9170673.837613396 text-tokens/s.
-  The row's relative noise margin was 0.08890700209398528.
-limitations: "The fork path covers offline raw text with a compatible local fast tokenizer and unsplit local Parquet input on Linux. It needs one Python thread, uninitialized CUDA, and multiple workers. Workers spill to temporary files if an arena fills."
+  Measured clean commit 640074e374dc6ccb7358b8fd86c93f2666b6c9f9 (640074e3) on a Modal CPU worker in the public Halo
+  1.3.0 image (gigatoken 0.9.0). Across the 3 timed repeats per side, the base ranged from 3526267.1174437487 to
+  3658351.177681042 text-tokens/s (median 3603223.4 text-tokens/s, 29.041 s in the clock, 321.72 CPU s, 55.9 s launch)
+  and the head ranged from 48270071.71544103 to 53621812.12875107 text-tokens/s (median 50475055.7 text-tokens/s,
+  2.073 s in the clock, 9.37 CPU s, 28.7 s launch), a 14.008x (+1300.8%) throughput gain and 34.3x CPU-time reduction
+  with 100% bit-exact parity across 100,000 rows and 104,641,091 tokens. The row's relative noise margin was
+  0.13008452280028265. Header verification reads the first 512 KiB of tokenizer.json (over 1 MiB ByteLevel BPE files),
+  the Thrift page scan indexes 1 dictionary page and 98 Snappy data pages in about 1 ms (splitting pages over 2048 rows
+  into 512-row slices and running splits under 2000 rows in-process), and workers pull 4-byte slice IDs from os.pipe().
+limitations: >-
+  The page-streaming fork path covers offline raw text (--mode text, --tokenizer_backend hf) on Linux with unsplit
+  local Parquet input, one Python thread, uninitialized CUDA, and multiple workers. Direct page streaming handles flat
+  non-null UTF-8 columns stored uncompressed or compressed with Snappy in PLAIN, PLAIN_DICTIONARY or RLE_DICTIONARY
+  pages, and falls back to a single-column Arrow read when nulls or other encodings appear. Direct gigatoken header
+  verification covers normalizer-free ByteLevel BPE tokenizer.json files over 1 MiB; other fast tokenizers verify or
+  encode with tokenizers, and non-fork environments run posix_spawn Arrow stream workers. Workers spill to temporary
+  files when their shared-memory slice fills.
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.
