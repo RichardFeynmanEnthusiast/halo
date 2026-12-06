@@ -20,11 +20,10 @@ from transformers import AutoTokenizer, PreTrainedTokenizerFast
 from halo.data.pipeline.text_rows import build_text_row_processor
 from halo.data.pipeline.text_tokenizer_worker import TEXT_TOKEN_SCHEMA
 from halo.data.preprocessed import local_tokenizer, text_tokenization, tokenization
-from halo.data.preprocessed.local_tokenizer import LocalTokenizer
+from halo.data.preprocessed.local_tokenizer import LocalTokenizer, apply_tokenizer_overrides
 from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.preprocessed.prepare_dataset_tool import (
     PrepareDatasetArguments,
-    apply_tokenizer_overrides,
     load_input_dataset,
     load_tokenizer,
 )
@@ -282,3 +281,7 @@ def test_local_parquet_real_gigatoken_bpe_matches_hf(bpe_checkpoint, monkeypatch
     actual = _run_forked_parquet(bpe_checkpoint, monkeypatch, rows, max_length=6, pack=pack, eos=eos)
 
     assert actual.equals(expected)
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

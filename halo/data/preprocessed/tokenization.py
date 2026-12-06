@@ -38,13 +38,16 @@ from halo.data.pipeline.text_tokenizer_worker import TEXT_TOKEN_SCHEMA
 from halo.data.pipeline.vlm_rows import build_vlm_history
 from halo.data.preprocessed.local_tokenizer import LocalTokenizer
 from halo.data.preprocessed.metadata import PreprocessingConfig
+from halo.data.preprocessed.parquet_pages import scan_parquet_text_pages
 from halo.data.preprocessed.text_tokenization import (
+    build_forked_page_table,
     build_forked_text_table,
     build_tokenized_text_table,
     find_gigatoken_encoder,
     open_parquet_text,
     open_raw_tokenizer,
     supports_gigatoken_encoder,
+    supports_header_gigatoken_encoder,
     supports_text_fork,
 )
 from halo.data.sources.local_parquet import LocalParquetDataset
@@ -244,18 +247,58 @@ def _tokenize_local_parquet(
     workers = _resolve_text_workers(config)
     if not (supports_text_fork(workers) and not torch.cuda.is_initialized() and tokenizer.supports_raw_tokenizer):
         return None
-    json_path = str(tokenizer.tokenizer_json_path)
+    parquet_path = dataset._halo_parquet_path
+    json_path = tokenizer.tokenizer_json_path
+    pages = scan_parquet_text_pages(parquet_path, config.text_field)
+    if pages is not None:
+        try:
+            if pages.num_rows != len(dataset):
+                raise ValueError(f"{parquet_path} changed its row count after its footer was read")
+            inspected = tokenizer.inspect_raw_tokenizer_header()
+            gigatoken_encoder = find_gigatoken_encoder(json_path, split_special_tokens=tokenizer.split_special_tokens)
+            backend: Tokenizer | None = None
+            if (
+                gigatoken_encoder is not None
+                and inspected is not None
+                and not (config.append_eos and tokenizer.eos_token is not None and inspected[2] is None)
+                and supports_header_gigatoken_encoder(gigatoken_encoder, json_path, inspected[0], inspected[1])
+            ):
+                eos_id = inspected[2] if config.append_eos else None
+            else:
+                backend = Tokenizer.from_file(str(json_path))
+                if (inspected is None and not tokenizer.verify_raw_tokenizer(backend)) or torch.cuda.is_initialized():
+                    return None
+                eos_id = tokenizer.resolve_eos_token_id(backend) if config.append_eos else None
+                if config.append_eos and tokenizer.eos_token is not None and eos_id is None:
+                    return None
+                if gigatoken_encoder is not None and not supports_gigatoken_encoder(
+                    gigatoken_encoder, backend, pages.first_nonempty_sample()
+                ):
+                    gigatoken_encoder = None
+            if not supports_text_fork(workers) or torch.cuda.is_initialized():
+                return None
+            table = build_forked_page_table(
+                pages,
+                backend,
+                workers=workers,
+                cap=_text_cap(config, eos_id),
+                eos_id=eos_id,
+                split_special_tokens=tokenizer.split_special_tokens,
+                gigatoken_encoder=gigatoken_encoder,
+            )
+        finally:
+            pages.close()
+        return _wrap_tokenized_text(table, len(dataset), Split.TRAIN, config, split_name)
+
     with (
-        open_parquet_text(dataset._halo_parquet_path, config.text_field) as reading,
-        open_raw_tokenizer(json_path) as raw_loading,
+        open_parquet_text(parquet_path, config.text_field) as reading,
+        open_raw_tokenizer(str(json_path)) as raw_loading,
     ):
-        gigatoken_encoder = find_gigatoken_encoder(
-            tokenizer.tokenizer_json_path, split_special_tokens=tokenizer.split_special_tokens
-        )
+        gigatoken_encoder = find_gigatoken_encoder(json_path, split_special_tokens=tokenizer.split_special_tokens)
     texts = reading.result()
     backend = raw_loading.result()
     if len(texts) != len(dataset):
-        raise ValueError(f"{dataset._halo_parquet_path} changed its row count after its footer was read")
+        raise ValueError(f"{parquet_path} changed its row count after its footer was read")
     if not supports_text_fork(workers) or torch.cuda.is_initialized() or not tokenizer.verify_raw_tokenizer(backend):
         return None
     eos_id = tokenizer.resolve_eos_token_id(backend) if config.append_eos else None

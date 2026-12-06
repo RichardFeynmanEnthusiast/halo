@@ -16,13 +16,14 @@ from transformers import AutoTokenizer, Qwen3Config
 import halo.model_loading.parallel.loader as loader
 from halo.configs.script_arguments import ModelArguments
 from halo.configs.sft import SFTScriptArguments
+from halo.data.preprocessed.local_tokenizer import apply_tokenizer_overrides
 from halo.data.preprocessed.metadata import (
     PreprocessingConfig,
     load_preprocessed_metadata,
     verify_preprocessed_dataset,
 )
 from halo.data.preprocessed.preparation import preprocess_dataset
-from halo.data.preprocessed.prepare_dataset_tool import apply_tokenizer_overrides, load_vlm_processor
+from halo.data.preprocessed.prepare_dataset_tool import load_vlm_processor
 from halo.data.sources.paths import METADATA_FILE
 from halo.distributed.tensor_parallel.hf_plan import is_input_embedding_tp_sharded
 from halo.entrypoints.model_setup import install_resolved_tokenizer, load_model_and_tokenizer

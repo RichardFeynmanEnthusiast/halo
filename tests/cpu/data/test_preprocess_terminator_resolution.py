@@ -8,13 +8,13 @@ import pytest
 from datasets import Dataset, DatasetDict
 
 from halo.data.preprocessed import tokenization
+from halo.data.preprocessed.local_tokenizer import apply_tokenizer_overrides
 from halo.data.preprocessed.metadata import (
     PreprocessingConfig,
     load_preprocessed_metadata,
     verify_preprocessed_dataset,
 )
 from halo.data.preprocessed.preparation import preprocess_dataset
-from halo.data.preprocessed.prepare_dataset_tool import apply_tokenizer_overrides
 from halo.data.turn_markers import resolve_eos_token_ids
 from halo.model_loading.tokenizer_setup import sync_special_token_id
 from tests.common.models import GEMMA4_26B_A4B, GLM4_FLASH, GPT_OSS_20B_OPENAI, QWEN3_0_6B

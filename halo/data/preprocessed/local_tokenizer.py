@@ -13,6 +13,8 @@ from transformers.utils import is_mistral_common_available
 from halo.model_loading.tokenizer_setup import set_run_chat_template
 
 _OVERRIDE_FIELDS = ("pad_token", "eos_token", "bos_token", "chat_template")
+_HEADER_PREFIX_BYTES = 524_288
+_JSON_WHITESPACE = " \t\r\n"
 _RAW_CONFIG_FIELDS = frozenset(
     {
         "added_tokens_decoder",
@@ -42,6 +44,7 @@ _LOCAL_ATTRIBUTES = frozenset(
         "_materialize",
         "tokenizer_json_path",
         "supports_raw_tokenizer",
+        "inspect_raw_tokenizer_header",
         "verify_raw_tokenizer",
         "resolve_eos_token_id",
     }
@@ -61,6 +64,87 @@ def apply_tokenizer_overrides(tokenizer, config) -> None:
 
 def _token_content(value):
     return value.get("content") if isinstance(value, dict) else value
+
+
+def _skip_json_ws(raw: str, pos: int, limit: int) -> int:
+    while pos < limit and raw[pos] in _JSON_WHITESPACE:
+        pos += 1
+    return pos
+
+
+def _parse_json_header_text(raw: str) -> tuple[dict, bool] | None:
+    decoder = json.JSONDecoder()
+    limit = len(raw)
+    pos = _skip_json_ws(raw, 0, limit)
+    if pos >= limit or raw[pos] != "{":
+        return None
+    pos = _skip_json_ws(raw, pos + 1, limit)
+    header: dict = {}
+    while pos < limit and raw[pos] != "}":
+        key, pos = decoder.raw_decode(raw, pos)
+        pos = _skip_json_ws(raw, pos, limit)
+        if pos >= limit or raw[pos] != ":":
+            return None
+        pos = _skip_json_ws(raw, pos + 1, limit)
+        if key == "model" and pos < limit and raw[pos] == "{":
+            mpos = _skip_json_ws(raw, pos + 1, limit)
+            model_meta: dict = {}
+            while mpos < limit and raw[mpos] != "}":
+                mkey, mpos = decoder.raw_decode(raw, mpos)
+                mpos = _skip_json_ws(raw, mpos, limit)
+                if mpos >= limit or raw[mpos] != ":":
+                    return None
+                mpos = _skip_json_ws(raw, mpos + 1, limit)
+                if mkey in ("vocab", "merges"):
+                    header["model"] = model_meta
+                    return header, True
+                mval, mpos = decoder.raw_decode(raw, mpos)
+                model_meta[mkey] = mval
+                mpos = _skip_json_ws(raw, mpos, limit)
+                if mpos < limit and raw[mpos] == ",":
+                    mpos = _skip_json_ws(raw, mpos + 1, limit)
+            header["model"] = model_meta
+            return header, False
+        val, pos = decoder.raw_decode(raw, pos)
+        header[key] = val
+        pos = _skip_json_ws(raw, pos, limit)
+        if pos < limit and raw[pos] == ",":
+            pos = _skip_json_ws(raw, pos + 1, limit)
+    return (header, False) if pos < limit and raw[pos] == "}" else None
+
+
+def _read_tokenizer_json_header(path: Path) -> dict | None:
+    try:
+        with path.open("rb") as source:
+            prefix = source.read(_HEADER_PREFIX_BYTES)
+        if len(prefix) < _HEADER_PREFIX_BYTES:
+            parsed = _parse_json_header_text(prefix.decode("utf-8"))
+            return None if parsed is None else parsed[0]
+        try:
+            parsed = _parse_json_header_text(prefix.decode("utf-8", errors="ignore"))
+        except json.JSONDecodeError:
+            parsed = None
+        if parsed is not None and parsed[1] and "added_tokens" in parsed[0]:
+            return parsed[0]
+        parsed = _parse_json_header_text(path.read_text(encoding="utf-8"))
+        return None if parsed is None else parsed[0]
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError):
+        return None
+
+
+def _verify_added_tokens(config: dict, added: dict[int, AddedToken]) -> bool:
+    for number, token in (config.get("added_tokens_decoder") or {}).items():
+        if not isinstance(token, dict):
+            return False
+        expected = AddedToken(**{key: value for key, value in token.items() if key != "__type"})
+        actual = added.get(int(number))
+        if actual is None or actual.__getstate__() != expected.__getstate__():
+            return False
+    special = [config[name] for name in PreTrainedTokenizerBase.SPECIAL_TOKENS_ATTRIBUTES if config.get(name)] + (
+        config.get("extra_special_tokens") or []
+    )
+    contents = {token.content for token in added.values() if token.special}
+    return all(_token_content(token) in contents for token in special)
 
 
 def _load_hf_tokenizer(path, trust_remote_code, pad_token, eos_token, bos_token, chat_template):
@@ -128,22 +212,31 @@ class LocalTokenizer(PreTrainedTokenizerBase):
             )
         )
 
+    def inspect_raw_tokenizer_header(self) -> tuple[dict, dict[int, AddedToken], int | None] | None:
+        """Read and verify ``tokenizer.json`` metadata and added tokens without parsing ``vocab`` or ``merges``."""
+        header = _read_tokenizer_json_header(self.tokenizer_json_path)
+        if header is None:
+            return None
+        try:
+            added = {
+                int(entry["id"]): AddedToken(**{key: value for key, value in entry.items() if key != "id"})
+                for entry in (header.get("added_tokens") or ())
+            }
+        except (KeyError, TypeError, ValueError):
+            return None
+        if not _verify_added_tokens(self._local_config, added):
+            return None
+        if self.eos_token is None:
+            eos_id = None
+        elif self._local_eos_id is not None:
+            eos_id = self._local_eos_id
+        else:
+            eos_id = next((tok_id for tok_id, tok in added.items() if tok.content == self.eos_token), None)
+        return header, added, eos_id
+
     def verify_raw_tokenizer(self, backend: Tokenizer) -> bool:
         """Check that HF's special-token setup cannot change the serialized matcher."""
-        config = self._local_config
-        added = backend.get_added_tokens_decoder()
-        for number, token in (config.get("added_tokens_decoder") or {}).items():
-            if not isinstance(token, dict):
-                return False
-            expected = AddedToken(**{key: value for key, value in token.items() if key != "__type"})
-            actual = added.get(int(number))
-            if actual is None or actual.__getstate__() != expected.__getstate__():
-                return False
-        special = [config[name] for name in PreTrainedTokenizerBase.SPECIAL_TOKENS_ATTRIBUTES if config.get(name)] + (
-            config.get("extra_special_tokens") or []
-        )
-        contents = {token.content for token in added.values() if token.special}
-        return all(_token_content(token) in contents for token in special)
+        return _verify_added_tokens(self._local_config, backend.get_added_tokens_decoder())
 
     def resolve_eos_token_id(self, backend: Tokenizer) -> int | None:
         if self._local_eos_id is not None:

@@ -1,6 +1,7 @@
 """The offline Parquet loader defers data reads and preserves the eager path for splitting."""
 
 import pyarrow.parquet as pq
+import pytest
 from datasets import Dataset
 
 from halo.data.preprocessed.metadata import PreprocessingConfig
@@ -49,3 +50,7 @@ def test_preparation_test_size_returns_eager_datasets(tmp_path):
 
     assert type(split["train"]) is type(split["test"]) is Dataset
     assert (len(split["train"]), len(split["test"])) == (3, 1)
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
