@@ -33,6 +33,7 @@ from halo.weight_sync.group_layout import (
     reject_split_nodes,
     resolve_group_layout,
 )
+from halo.weight_sync.staging import ChunkStager
 from halo.weight_sync.transport.bounded_waits import CHUNK_SYNC_TIMEOUT_S
 from halo.weight_sync.transport.rendezvous import is_local_address, open_group_rendezvous
 from halo.weight_sync.update_stream import UpdateStream
@@ -95,6 +96,10 @@ class WeightSyncGroup(UpdateStream):
         """The client that owns the transport."""
         return self._members[0]
 
+    @property
+    def chunk_stager(self) -> ChunkStager:
+        return self.leader.chunk_stager
+
     def init_communicator(self, device: torch.device | str | int = 0) -> None:
         """Form one group over every server, the trainer's half on ``device``; any failure leaves nothing held."""
         sync_device = resolve_sync_device(device)
@@ -112,6 +117,7 @@ class WeightSyncGroup(UpdateStream):
 
     def abort_weight_update(self) -> None:
         self.drain_param_buffer()
+        self._join_pending_open(aborting=True)
         self.leader.release_chunk_staging()
         if not self._update_open:
             return

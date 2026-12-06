@@ -9,19 +9,20 @@ from torch.distributed.tensor import DTensor
 
 from halo.env import env_positive_int, env_str
 from halo.kernels.lowp.block_fp8 import SCALE_SUFFIX
-from halo.weight_sync.transport.packed_broadcast import PACKED_BUFFER_BYTES
 
-# Read once at import. The forwarding rank holds this plus the largest tensor, which is a chunk of its own; each
-# chunk costs one engine round trip, so a larger budget trades memory for fewer.
+# Read once at import. Smaller GPUs (< 120 GiB) stay on 1 GiB chunks; larger GPUs use fast-start 1.5 GiB then 6 GiB
+# unless HALO_WEIGHT_SYNC_CHUNK_MB pins an explicit budget.
 _CHUNK_MB_ENV = "HALO_WEIGHT_SYNC_CHUNK_MB"
-WEIGHT_SYNC_CHUNK_BYTES = env_positive_int(_CHUNK_MB_ENV, PACKED_BUFFER_BYTES >> 20) << 20
+DEFAULT_CHUNK_BYTES = 1024 * 1024 * 1024
+WEIGHT_SYNC_CHUNK_BYTES = env_positive_int(_CHUNK_MB_ENV, DEFAULT_CHUNK_BYTES >> 20) << 20
 # A budget the run sets holds on every device.
 _BUDGET_PINNED = env_str(_CHUNK_MB_ENV) is not None
-# On a sync GPU this large an unpinned budget rises to LARGE_DEVICE_CHUNK_BYTES: a vLLM chunk pays one HTTP and engine
-# RPC round trip, and the forwarding rank stages two chunks (the double-buffered slabs) beside the one being buffered.
-# The engine receives each 1 GiB packed buffer on its own, so its memory does not grow with the chunk.
+# On a sync GPU this large an unpinned budget rises from 1.5 GiB on chunk 0 to 6 GiB on steady chunks: vLLM only
+# allocates 256 MiB x 2 packed buffers regardless of chunk size.
 LARGE_DEVICE_MEMORY_BYTES = 120 << 30
 LARGE_DEVICE_CHUNK_BYTES = 4 << 30
+LARGE_DEVICE_FIRST_CHUNK_BYTES = 1536 << 20
+LARGE_DEVICE_STEADY_CHUNK_BYTES = 6144 << 20
 
 # A block-FP8 weight and its scale are one co-load group of two, found by dtype and name, as the engine re-derives a
 # layer's kernel tensors only once both have landed.
@@ -96,19 +97,30 @@ def _device_memory_bytes(index: int) -> int:
     return torch.cuda.get_device_properties(index).total_memory
 
 
-def chunk_budget(device: torch.device | None, budget: int = WEIGHT_SYNC_CHUNK_BYTES) -> int:
-    """The chunk budget on sync device ``device``: ``budget``, or :data:`LARGE_DEVICE_CHUNK_BYTES` on a CUDA device of
-    at least :data:`LARGE_DEVICE_MEMORY_BYTES` when ``HALO_WEIGHT_SYNC_CHUNK_MB`` is unset. Smaller GPUs (H100, RTX 6000
-    PRO) keep the 1 GiB default."""
-    if _BUDGET_PINNED or device is None or device.type != "cuda":
+def is_large_sync_device(device: torch.device | None) -> bool:
+    """Whether ``device`` is a CUDA device with at least :data:`LARGE_DEVICE_MEMORY_BYTES`."""
+    if device is None or device.type != "cuda":
+        return False
+    index = (torch.cuda.current_device() if torch.cuda.is_available() else 0) if device.index is None else device.index
+    return _device_memory_bytes(index) >= LARGE_DEVICE_MEMORY_BYTES
+
+
+def chunk_budget(
+    device: torch.device | None,
+    budget: int = WEIGHT_SYNC_CHUNK_BYTES,
+    *,
+    chunks_flushed: int | None = None,
+) -> int:
+    """The chunk budget on sync device ``device``: ``budget`` on < 120 GiB GPUs or when ``HALO_WEIGHT_SYNC_CHUNK_MB``
+    is set; on >= 120 GiB GPUs, ``1.5 GiB`` on chunk 0 and ``6 GiB`` on steady chunks (``4 GiB`` when
+    ``chunks_flushed is None``)."""
+    if _BUDGET_PINNED or not is_large_sync_device(device):
         return budget
-    if device.index is None:
-        index = torch.cuda.current_device() if torch.cuda.is_available() else 0
-    else:
-        index = device.index
-    if _device_memory_bytes(index) < LARGE_DEVICE_MEMORY_BYTES:
+    if chunks_flushed is None:
+        return max(budget, LARGE_DEVICE_CHUNK_BYTES)
+    if budget != WEIGHT_SYNC_CHUNK_BYTES:
         return budget
-    return max(budget, LARGE_DEVICE_CHUNK_BYTES)
+    return LARGE_DEVICE_FIRST_CHUNK_BYTES if chunks_flushed == 0 else LARGE_DEVICE_STEADY_CHUNK_BYTES
 
 
 def snapshot_to_sync_device(

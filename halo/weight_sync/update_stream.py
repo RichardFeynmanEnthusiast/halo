@@ -2,14 +2,21 @@
 buffer and the open, send and close of an update, over the engine steps a subclass supplies."""
 
 import logging
+import time
 from abc import ABC, abstractmethod
 from collections.abc import Iterable
 
 import torch
 
 from halo.weight_sync.chunking import declared_co_load_groups, split_co_loaded
+from halo.weight_sync.clients.server_calls import AsyncCall, PooledAsyncCall
+from halo.weight_sync.transport.bounded_waits import CHUNK_SYNC_TIMEOUT_S
+from halo.weight_sync.transport.packed_broadcast import PACKED_BUFFER_BYTES
 
 logger = logging.getLogger(__name__)
+
+_OPEN_ABORT_GRACE_S = 30.0
+_OPEN_JOIN_FLOOR_S = 300.0
 
 
 class UpdateStream(ABC):
@@ -74,6 +81,13 @@ class UpdateStream(ABC):
         """Narrow the co-load groups to the members the pushed model's modules declare."""
         self._co_load_groups = declared_co_load_groups(self.CO_LOADED_PARAM_GROUPS, module_names)
 
+    def begin_open_update(self) -> None:
+        """Start quiescing and opening the engine update on a background thread before the first chunk fills."""
+        if self._update_open or self._pending_open is not None or self._unusable_reason is not None:
+            return
+        self._open_started_at = time.monotonic()
+        self._pending_open = PooledAsyncCall(self._start_engine_update, name="open_weight_update")
+
     def buffer_param(self, name: str, snapshot: torch.Tensor) -> None:
         """Buffer a snapshot by reference for the next chunk; a pool shares it across streams, read-only."""
         self._param_buffer.append((name, snapshot))
@@ -119,7 +133,7 @@ class UpdateStream(ABC):
 
     def finish_weight_update(self) -> None:
         """Send the tail chunk, close the update and resume the engine(s); no-op if nothing was buffered."""
-        if not self._param_buffer and not self._update_open:
+        if not self._param_buffer and not self._update_open and self._pending_open is None:
             return
         # A group still incomplete at the tail never completes, and the engine drops a lone half silently.
         _, held = split_co_loaded(self._param_buffer, self._co_load_groups)
@@ -132,6 +146,7 @@ class UpdateStream(ABC):
         self._open_update()
         self._close_update(self._param_buffer)
         self.drain_param_buffer()  # only once the tail landed
+        self.last_chunks_sent = self._chunks_sent
         # A later failure before the next open concerns an engine this sync finished with.
         self._chunks_sent = 0
 
@@ -142,8 +157,32 @@ class UpdateStream(ABC):
         self._update_open = False
         # Non-zero means the engine is partly rewritten.
         self._chunks_sent = 0
+        self.last_chunks_sent = 0
+        self.open_overlap_ms = 0.0
+        self._open_started_at: float | None = None
+        self._pending_open: AsyncCall | None = None
         self._snapshot_event: torch.cuda.Event | None = None
         self._chunk_snapshot_event: torch.cuda.Event | None = None
+
+    def _join_pending_open(self, *, aborting: bool = False) -> None:
+        pending, self._pending_open = self._pending_open, None
+        if pending is None:
+            return
+        if aborting:
+            pending.join(_OPEN_ABORT_GRACE_S)
+            if not pending.is_alive() and pending.error is None:
+                self._update_open = True
+            self._open_started_at = None
+            return
+        elapsed_before_join = (
+            (time.monotonic() - self._open_started_at) * 1000.0 if self._open_started_at is not None else 0.0
+        )
+        pending.wait(timeout=max(CHUNK_SYNC_TIMEOUT_S, _OPEN_JOIN_FLOOR_S))
+        if self._open_started_at is not None:
+            total_ms = (time.monotonic() - self._open_started_at) * 1000.0
+            self.open_overlap_ms = min(elapsed_before_join, total_ms)
+            self._open_started_at = None
+        self._update_open = True
 
     def _take_snapshot_event(self, held: list[tuple[str, torch.Tensor]]) -> torch.cuda.Event | None:
         event, self._snapshot_event = self._snapshot_event, None
@@ -155,18 +194,33 @@ class UpdateStream(ABC):
 
     def _open_update(self) -> None:
         if self._update_open:
+            self._pending_open = None
             return
         if self._unusable_reason is not None:
+            self._pending_open = None
             raise RuntimeError(self._unusable_reason)
         # Before the engine is touched, so a failure to open leaves the sync replayable.
         self._chunks_sent = 0
-        self._start_engine_update()
-        self._update_open = True
+        if self._pending_open is not None:
+            self._join_pending_open(aborting=False)
+        else:
+            self.open_overlap_ms = 0.0
+            self._start_engine_update()
+            self._update_open = True
+
+    def _partition_chunk_for_wire(self, chunk: list[tuple[str, torch.Tensor]]) -> list[tuple[str, torch.Tensor]]:
+        """Put >256 MiB contiguous tensors first on vLLM when no co-load group pins order so each rides zero-copy."""
+        if self._co_load_groups or self.BACKEND_NAME.lower() != "vllm":
+            return chunk
+        large = [item for item in chunk if item[1].nbytes > PACKED_BUFFER_BYTES and item[1].is_contiguous()]
+        small = [item for item in chunk if not (item[1].nbytes > PACKED_BUFFER_BYTES and item[1].is_contiguous())]
+        return large + small
 
     def _transmit_chunk(self, chunk: list[tuple[str, torch.Tensor]], final: bool = False) -> None:
         """Put one chunk on the wire, counting it and disowning the engine when it fails mid-update."""
         if not chunk:
             return
+        chunk = self._partition_chunk_for_wire(chunk)
         try:
             self._broadcast_chunk(chunk, final)
         except BaseException:

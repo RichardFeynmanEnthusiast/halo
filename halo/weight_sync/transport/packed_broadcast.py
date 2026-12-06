@@ -1,15 +1,14 @@
-"""Pack weights into ~1GB buffers and broadcast each as one NCCL op, alternating CUDA streams (the wire format is
-vendored from vLLM v0.18.0, Apache-2.0), and the send-buffer bookkeeping the staging shares: the caching allocator
+"""Pack weights into 256 MiB buffers and broadcast each as one NCCL op, alternating CUDA streams (the wire format
+is vendored from vLLM v0.18.0, Apache-2.0), and the send-buffer bookkeeping the staging shares: the caching allocator
 reuses a block only for the stream that allocated it and knows another stream's reads only once recorded."""
 
 from collections.abc import Sequence
 
 import torch
 
-from halo.weight_sync.transport.bounded_waits import CHUNK_SYNC_TIMEOUT_S, bounded_stream_sync
 from halo.weight_sync.transport.pynccl import PyNcclCommunicator
 
-PACKED_BUFFER_BYTES = 1024 * 1024 * 1024
+PACKED_BUFFER_BYTES = 256 * 1024 * 1024
 PACKED_NUM_BUFFERS = 2
 
 
@@ -65,17 +64,33 @@ def broadcast_packed(
     streams: list[torch.cuda.Stream],
     *,
     ready: torch.cuda.Event | None,
-) -> None:
-    """Broadcast each of ``buffers`` as one NCCL op, on one of ``streams`` per buffer in turn, once ``ready`` (recorded
-    by the packing) has passed. The buffers are only read, so any number of communicators may send the same ones."""
+    first_op_events: list[torch.cuda.Event] | None = None,
+) -> list[torch.cuda.Event]:
+    """Enqueue each of ``buffers`` as one NCCL broadcast on ``streams`` in turn without blocking the CPU thread,
+    returning one completion CUDA event per active stream. ``ready`` (recorded by the packing) gates the first op on
+    each stream; ``first_op_events``, when provided, receives an event recorded immediately after ``buffers[0]``."""
     if len(streams) != PACKED_NUM_BUFFERS:
         raise ValueError(f"streams must match PACKED_NUM_BUFFERS ({PACKED_NUM_BUFFERS}), got {len(streams)}")
+    if not buffers:
+        return []
+    waited_ready = [False] * PACKED_NUM_BUFFERS
+    active_count = min(len(buffers), PACKED_NUM_BUFFERS)
     for index, buffer in enumerate(buffers):
-        stream = streams[index % PACKED_NUM_BUFFERS]
-        # A server death mid-sync raises here instead of hanging the broadcast.
-        bounded_stream_sync(stream, timeout_s=CHUNK_SYNC_TIMEOUT_S, what="packed weight broadcast", abort=group.abort)
+        stream_idx = index % PACKED_NUM_BUFFERS
+        stream = streams[stream_idx]
         with torch.cuda.stream(stream):
-            if ready is not None:
+            if ready is not None and not waited_ready[stream_idx]:
                 stream.wait_event(ready)
+                waited_ready[stream_idx] = True
             hold_for_stream(buffer, stream)
             group.broadcast(buffer)
+            if index == 0 and first_op_events is not None:
+                first_ev = torch.cuda.Event()
+                first_ev.record(stream)
+                first_op_events.append(first_ev)
+    done_events: list[torch.cuda.Event] = []
+    for stream_idx in range(active_count):
+        done = torch.cuda.Event()
+        done.record(streams[stream_idx])
+        done_events.append(done)
+    return done_events

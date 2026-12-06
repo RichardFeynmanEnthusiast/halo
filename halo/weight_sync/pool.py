@@ -61,6 +61,8 @@ class WeightSyncPool:
         self._co_load_module_names: tuple[str, ...] | None = None
         # Only the pool knows when every server is done with a snapshot.
         self._buffered_bytes = 0
+        self._chunks_flushed = 0
+        self.last_chunks_sent = 0
         # The one staging every client of a ``per_server`` pool broadcasts from.
         self._stager: ChunkStager = client_cls.CHUNK_STAGER()
         # NCCL groups cannot form concurrently, so reconnects from parallel flush threads take turns.
@@ -123,11 +125,29 @@ class WeightSyncPool:
         group = self.group
         return self._clients[0] if group is None else group.leader
 
+    @property
+    def chunk_stager(self) -> ChunkStager:
+        group = self.group
+        return self._stager if group is None else group.chunk_stager
+
+    @property
+    def open_overlap_ms(self) -> float:
+        return max((getattr(client, "open_overlap_ms", 0.0) for client in self._clients), default=0.0)
+
     def scope_co_load_groups(self, module_names: Iterable[str]) -> None:
         """Narrow every client's co-load groups to the pushed model, rebuilt clients included."""
         self._co_load_module_names = tuple(module_names)
         for client in self._clients:
             client.scope_co_load_groups(self._co_load_module_names)
+
+    def begin_open_update(self) -> None:
+        """Start opening updates across clients concurrently before the first chunk fills."""
+        if not self._initialized or not self._clients:
+            return
+        for client in self._clients:
+            begin_open = getattr(client, "begin_open_update", None)
+            if begin_open is not None:
+                begin_open()
 
     def mark_servers_restarted(self, urls: Iterable[str]) -> None:
         """Record servers known to have restarted whose clients are not replaced yet: :meth:`reconnect_servers`
@@ -160,7 +180,11 @@ class WeightSyncPool:
             weights,
             device=self._device,
             buffered_bytes=self._buffered_bytes,
-            budget=chunk_budget(self._device, WEIGHT_SYNC_CHUNK_BYTES),
+            budget=chunk_budget(
+                self._device,
+                WEIGHT_SYNC_CHUNK_BYTES,
+                chunks_flushed=self._chunks_flushed,
+            ),
             flush=self._flush_chunk_to_every_server,
             owned=owned,
         )
@@ -175,9 +199,11 @@ class WeightSyncPool:
             return
         try:
             self._run_on_every_client(lambda index: self._clients[index].finish_weight_update(), "final flush")
+            self.last_chunks_sent = max((getattr(client, "last_chunks_sent", 0) for client in self._clients), default=0)
         finally:
             self._stager.release()
         self._buffered_bytes = 0
+        self._chunks_flushed = 0
 
     def abort_weight_update(self) -> None:
         """Close the open update on every server after a failed sync; never raises."""
@@ -188,6 +214,7 @@ class WeightSyncPool:
                 client.abort_weight_update()
         self._stager.release()
         self._buffered_bytes = 0
+        self._chunks_flushed = 0
 
     def close_communicator(self) -> None:
         """Close every client; one marked restarted is released without contacting its old peer, which is gone."""
@@ -327,6 +354,7 @@ class WeightSyncPool:
         self._run_on_every_client(lambda index: self._clients[index].flush_chunk(), "chunk flush")
         # Every client holds the same snapshots, so what one kept back for a co-load partner they all did.
         self._buffered_bytes = max((client.buffered_bytes for client in self._clients), default=0)
+        self._chunks_flushed += 1
 
     def _run_on_every_client(self, operation: Callable[[int], None], what: str) -> None:
         """Run ``operation(index)`` on every client concurrently, raising one aggregated failure. Indexed, so a

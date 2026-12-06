@@ -4,6 +4,7 @@ held for staging is one chunk (the largest tensor, when it rides alone), however
 import threading
 import weakref
 from abc import ABC, abstractmethod
+from collections import deque
 from collections.abc import Sequence
 from contextlib import AbstractContextManager, nullcontext
 
@@ -22,6 +23,7 @@ from halo.weight_sync.transport.packed_broadcast import (
 _DEFAULT_PACK_TENSORS = pack_tensors
 # Single-tensor wire groups at or above 64 MiB broadcast directly from their snapshot without a slab copy.
 _ZERO_COPY_GROUP_BYTES = 64 * 1024 * 1024
+_RECENT_STAGED_LIMIT = 16
 
 
 def _on(stream: torch.cuda.Stream | None) -> AbstractContextManager:
@@ -40,9 +42,19 @@ class StagedChunk:
     """The tensors one chunk puts on the wire, in order, read-only to every sender. A sender queues its reads after
     :attr:`ready`, holds :attr:`wire` for its stream and reports the event its last read retires on."""
 
-    def __init__(self, sources: Sequence[torch.Tensor], wire: list[torch.Tensor], ready: torch.cuda.Event | None):
+    def __init__(
+        self,
+        sources: Sequence[torch.Tensor],
+        wire: list[torch.Tensor],
+        ready: torch.cuda.Event | None,
+        *,
+        zero_copy_bytes: int = 0,
+        copied_bytes: int = 0,
+    ):
         self.wire = wire
         self.ready = ready
+        self.zero_copy_bytes = zero_copy_bytes
+        self.copied_bytes = copied_bytes
         # Weak, so a staged chunk neither pins its snapshots nor matches a later sync's tensor at a reused address.
         self._sources = [weakref.ref(tensor) for tensor in sources]
         self._readers: list[torch.cuda.Event] = []
@@ -64,6 +76,10 @@ class StagedChunk:
             ref() is tensor for ref, tensor in zip(self._sources, tensors, strict=True)
         )
 
+    def stages_tensor(self, tensor: torch.Tensor) -> bool:
+        """Whether ``tensor`` is one of the sources this chunk was staged from."""
+        return any(ref() is tensor for ref in self._sources)
+
 
 class ChunkStager(ABC):
     """Stages each chunk once and hands the same :class:`StagedChunk` to every caller of it, so concurrent senders
@@ -73,6 +89,9 @@ class ChunkStager(ABC):
         self._lock = threading.Lock()
         self._staged: StagedChunk | None = None
         self._snapshot_event: torch.cuda.Event | None = None
+        self._recent_staged: deque[StagedChunk] = deque(maxlen=_RECENT_STAGED_LIMIT)
+        self.zero_copy_bytes = 0
+        self.copied_bytes = 0
 
     @property
     @abstractmethod
@@ -87,6 +106,16 @@ class ChunkStager(ABC):
     @abstractmethod
     def _drop_buffers(self) -> None:
         """Free what is held across chunks."""
+
+    def recent_staged(self) -> tuple[StagedChunk, ...]:
+        """Weak-source snapshots of recently staged chunks for retirement event queries."""
+        with self._lock:
+            return tuple(self._recent_staged)
+
+    def reset_stats(self) -> None:
+        with self._lock:
+            self.zero_copy_bytes = 0
+            self.copied_bytes = 0
 
     def stage(
         self,
@@ -106,6 +135,9 @@ class ChunkStager(ABC):
                 self._staged = self._stage(tensors, readers)
             finally:
                 self._snapshot_event = None
+            self._recent_staged.append(self._staged)
+            self.zero_copy_bytes += self._staged.zero_copy_bytes
+            self.copied_bytes += self._staged.copied_bytes
             return self._staged
 
     def release(self) -> None:
@@ -113,6 +145,7 @@ class ChunkStager(ABC):
         another stream still reads)."""
         with self._lock:
             self._staged = None
+            self._recent_staged.clear()
             self._drop_buffers()
 
 
@@ -155,34 +188,65 @@ class PackedChunkStager(ChunkStager):
         if self._snapshot_event is not None:
             self._stream.wait_event(self._snapshot_event)
         groups = split_packed_groups(tensors, PACKED_BUFFER_BYTES)
-        if len(groups) == 1 and len(groups[0]) == 1 and groups[0][0].numel() >= _ZERO_COPY_GROUP_BYTES:
-            hold_for_stream(tensors[0], self._stream)
-            return StagedChunk(tensors, [groups[0][0]], _record_ready(self._stream))
 
-        total = sum(flat.numel() for group in groups for flat in group)
-        slot = self._next_slot
-        self._next_slot = (slot + 1) % PACKED_NUM_BUFFERS
-        for reader in self._slot_readers[slot]:
-            self._stream.wait_event(reader)
-        self._slot_readers[slot].clear()
-        slab = self._slabs[slot]
-        if slab is None or slab.numel() < total:
-            size = max(total, chunk_budget(device, WEIGHT_SYNC_CHUNK_BYTES))
-            slab = allocate_send_buffer(size, device, pool_stream=caller, send_stream=self._stream)
-            self._slabs[slot] = slab
+        # Pair each packed group with its source tensors so per-group >= 64 MiB tensors bypass the slab zero-copy.
+        grouped_sources: list[tuple[list[torch.Tensor], list[torch.Tensor], bool]] = []
+        cursor = 0
+        zero_copy_bytes = 0
+        slab_bytes = 0
+        for group in groups:
+            count = len(group)
+            sources = list(tensors[cursor : cursor + count])
+            cursor += count
+            zero_copy = count == 1 and group[0].numel() >= _ZERO_COPY_GROUP_BYTES
+            if zero_copy:
+                zero_copy_bytes += group[0].numel()
+            else:
+                slab_bytes += sum(flat.numel() for flat in group)
+            grouped_sources.append((group, sources, zero_copy))
+
+        slab: torch.Tensor | None = None
+        slot = 0
+        if slab_bytes > 0:
+            slot = self._next_slot
+            self._next_slot = (slot + 1) % PACKED_NUM_BUFFERS
+            for reader in self._slot_readers[slot]:
+                self._stream.wait_event(reader)
+            self._slot_readers[slot].clear()
+            slab = self._slabs[slot]
+            if slab is None or slab.numel() < slab_bytes:
+                min_slab = min(chunk_budget(device, WEIGHT_SYNC_CHUNK_BYTES), 2 * PACKED_BUFFER_BYTES)
+                size = max(slab_bytes, min_slab)
+                slab = allocate_send_buffer(size, device, pool_stream=caller, send_stream=self._stream)
+                self._slabs[slot] = slab
+
         wire: list[torch.Tensor] = []
         offset = 0
-        with torch.cuda.stream(self._stream):
-            for group in groups:
-                group_bytes = sum(flat.numel() for flat in group)
-                target = slab[offset : offset + group_bytes]
+        for group, sources, zero_copy in grouped_sources:
+            if zero_copy:
+                buf = group[0]
+                hold_for_stream(sources[0], self._stream)
+                hold_for_stream(buf, self._stream)
+                wire.append(buf)
+                continue
+            assert slab is not None
+            group_bytes = sum(flat.numel() for flat in group)
+            target = slab[offset : offset + group_bytes]
+            with torch.cuda.stream(self._stream):
                 torch.cat(group, dim=0, out=target)
-                wire.append(target)
-                offset += group_bytes
-        for tensor in tensors:
-            hold_for_stream(tensor, self._stream)
-        self._active_slots = (slot,)
-        return StagedChunk(tensors, wire, _record_ready(self._stream))
+            for source in sources:
+                hold_for_stream(source, self._stream)
+            wire.append(target)
+            offset += group_bytes
+
+        self._active_slots = (slot,) if slab_bytes > 0 else ()
+        return StagedChunk(
+            tensors,
+            wire,
+            _record_ready(self._stream),
+            zero_copy_bytes=zero_copy_bytes,
+            copied_bytes=slab_bytes,
+        )
 
     def _drop_buffers(self) -> None:
         self._slabs = [None] * PACKED_NUM_BUFFERS

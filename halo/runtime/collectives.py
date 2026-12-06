@@ -3,7 +3,7 @@
 import functools
 import itertools
 import pickle
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from typing import Any, TypeVar
 
 import torch
@@ -228,3 +228,172 @@ def gather_cat_to_rank(
     ):
         pass
     return result
+
+
+def _wire_view(tensor: torch.Tensor) -> torch.Tensor:
+    return tensor.view(torch.uint8) if tensor.dtype in _NCCL_UNSUPPORTED_DTYPES else tensor
+
+
+def _group_ranks(group: dist.ProcessGroup | None, world_size: int) -> list[int]:
+    return list(range(world_size)) if group is None else dist.get_process_group_ranks(group)
+
+
+def p2p_gather_cat_dict_to_rank(
+    tensors: Mapping[str, torch.Tensor],
+    group: dist.ProcessGroup | None,
+    world_size: int,
+    *,
+    dst: int,
+    receive: bool = True,
+    pre_allocated: Mapping[str, torch.Tensor] | None = None,
+    alloc_dst: Callable[[str, tuple[int, ...], torch.dtype, torch.device], torch.Tensor] | None = None,
+) -> dict[str, torch.Tensor]:
+    """COLLECTIVE over ``group``, which must hold global rank ``dst``: every rank's dict of equal-shaped tensors
+    concatenated along dim 0 in group-rank order in one ``dist.batch_isend_irecv``, on ``dst`` only (``{}`` elsewhere
+    and without ``receive``). Entries in ``pre_allocated`` on ``dst`` already hold ``dst``'s local slice."""
+    if not tensors:
+        return {}
+    is_dst = dist.get_rank() == dst
+    if world_size <= 1:
+        if not (is_dst and receive):
+            return {}
+        result: dict[str, torch.Tensor] = {}
+        for attr, tensor in tensors.items():
+            result[attr] = pre_allocated[attr] if pre_allocated and attr in pre_allocated else tensor
+        return result
+
+    group_ranks = _group_ranks(group, world_size)
+    dst_group_rank = group_ranks.index(dst)
+    if not is_dst:
+        contigs: list[torch.Tensor] = []
+        ops: list[dist.P2POp] = []
+        for tensor in tensors.values():
+            contig = tensor.contiguous()
+            contigs.append(contig)
+            ops.append(dist.P2POp(dist.isend, _wire_view(contig), dst, group=group))
+        for req in dist.batch_isend_irecv(ops):
+            req.wait()
+        return {}
+
+    result = {}
+    oom: torch.cuda.OutOfMemoryError | None = None
+    if receive:
+        try:
+            for attr, tensor in tensors.items():
+                if pre_allocated is not None and attr in pre_allocated:
+                    result[attr] = pre_allocated[attr]
+                    continue
+                full_shape = (tensor.shape[0] * world_size, *tensor.shape[1:])
+                dst_buf = (
+                    alloc_dst(attr, full_shape, tensor.dtype, tensor.device)
+                    if alloc_dst is not None
+                    else torch.empty(full_shape, dtype=tensor.dtype, device=tensor.device)
+                )
+                local_e = tensor.shape[0]
+                dst_buf[dst_group_rank * local_e : (dst_group_rank + 1) * local_e].copy_(tensor)
+                result[attr] = dst_buf
+        except torch.cuda.OutOfMemoryError as exc:
+            oom = exc
+            result.clear()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+
+    if receive and oom is None:
+        ops = []
+        for attr, tensor in tensors.items():
+            dst_buf = result[attr]
+            local_e = tensor.shape[0]
+            for peer_rank, peer_global_rank in enumerate(group_ranks):
+                if peer_rank != dst_group_rank:
+                    peer_slice = dst_buf[peer_rank * local_e : (peer_rank + 1) * local_e]
+                    ops.append(dist.P2POp(dist.irecv, _wire_view(peer_slice), peer_global_rank, group=group))
+        for req in dist.batch_isend_irecv(ops):
+            req.wait()
+        return result
+
+    # Drain peers' sends so they never hang in NCCL after receive=False or an OOM on dst.
+    drain_bufs: list[torch.Tensor] = []
+    ops = []
+    for tensor in tensors.values():
+        for peer_rank, peer_global_rank in enumerate(group_ranks):
+            if peer_rank != dst_group_rank:
+                buf = torch.empty(tensor.shape, dtype=tensor.dtype, device=tensor.device)
+                drain_bufs.append(buf)
+                ops.append(dist.P2POp(dist.irecv, _wire_view(buf), peer_global_rank, group=group))
+    for req in dist.batch_isend_irecv(ops):
+        req.wait()
+    drain_bufs.clear()
+    if oom is not None:
+        raise oom
+    return {}
+
+
+def p2p_gather_flat_shards_to_rank(
+    send_buf: torch.Tensor | None,
+    nbytes: int,
+    group: dist.ProcessGroup | None,
+    world_size: int,
+    *,
+    dst: int,
+    device: torch.device,
+    receive: bool = True,
+    recv_bufs: dict[int, torch.Tensor] | None = None,
+) -> dict[int, torch.Tensor]:
+    """COLLECTIVE over ``group``: transfer each non-``dst`` rank's ``nbytes`` flat ``uint8`` shard buffer to ``dst``
+    in one ``dist.batch_isend_irecv``. Returns ``{peer_group_rank: recv_buf[:nbytes]}`` on ``dst``."""
+    if world_size <= 1 or nbytes <= 0:
+        return {}
+    group_ranks = _group_ranks(group, world_size)
+    dst_group_rank = group_ranks.index(dst)
+    if dist.get_rank() != dst:
+        assert send_buf is not None
+        contig = send_buf[:nbytes].contiguous()
+        for req in dist.batch_isend_irecv([dist.P2POp(dist.isend, contig, dst, group=group)]):
+            req.wait()
+        return {}
+
+    received: dict[int, torch.Tensor] = {}
+    oom: torch.cuda.OutOfMemoryError | None = None
+    if receive:
+        try:
+            for peer_rank in range(world_size):
+                if peer_rank == dst_group_rank:
+                    continue
+                buf = recv_bufs.get(peer_rank) if recv_bufs is not None else None
+                if buf is None or buf.numel() < nbytes:
+                    buf = torch.empty(nbytes, dtype=torch.uint8, device=device)
+                    if recv_bufs is not None:
+                        recv_bufs[peer_rank] = buf
+                received[peer_rank] = buf[:nbytes]
+        except torch.cuda.OutOfMemoryError as exc:
+            oom = exc
+            received.clear()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+
+    if receive and oom is None:
+        ops = [
+            dist.P2POp(dist.irecv, view, group_ranks[peer_rank], group=group)
+            for peer_rank, view in received.items()
+        ]
+        for req in dist.batch_isend_irecv(ops):
+            req.wait()
+        return received
+
+    drain = [
+        torch.empty(nbytes, dtype=torch.uint8, device=device)
+        for peer_rank in range(world_size)
+        if peer_rank != dst_group_rank
+    ]
+    ops = [
+        dist.P2POp(dist.irecv, buf, peer_global_rank, group=group)
+        for buf, peer_global_rank in zip(
+            drain, (r for idx, r in enumerate(group_ranks) if idx != dst_group_rank), strict=True
+        )
+    ]
+    for req in dist.batch_isend_irecv(ops):
+        req.wait()
+    drain.clear()
+    if oom is not None:
+        raise oom
+    return {}

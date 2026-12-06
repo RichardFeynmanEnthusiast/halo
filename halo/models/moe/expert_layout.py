@@ -76,12 +76,13 @@ class ExpertLayout:
             )
 
 
-def interleave_gate_up(gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
+def interleave_gate_up(gate: torch.Tensor, up: torch.Tensor, *, out: torch.Tensor | None = None) -> torch.Tensor:
     """``[g0, u0, g1, u1, ...]`` along the last axis, for weights ``[E, H, M]`` and biases ``[E, M]`` alike."""
-    interleaved = torch.empty(*gate.shape[:-1], 2 * gate.shape[-1], device=gate.device, dtype=gate.dtype)
-    interleaved[..., ::2] = gate
-    interleaved[..., 1::2] = up
-    return interleaved
+    target_shape = (*gate.shape[:-1], 2 * gate.shape[-1])
+    if out is None:
+        return torch.stack((gate, up), dim=-1).reshape(target_shape)
+    torch.stack((gate, up), dim=-1, out=out.view(*gate.shape, 2))
+    return out
 
 
 def split_interleaved_gate_up(interleaved: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:

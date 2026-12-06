@@ -9,11 +9,15 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from halo.weight_sync.clients import base as client_base
+from halo.weight_sync.clients.vllm import VLLMWeightSyncClient
+from halo.weight_sync.staging import StagedChunk
 from halo.weight_sync.transport import bounded_waits, packed_broadcast, pynccl
 from halo.weight_sync.transport.nccl_library import ncclComm_t, ncclUniqueId
 from halo.weight_sync.transport.packed_broadcast import PACKED_NUM_BUFFERS, broadcast_packed
 from halo.weight_sync.transport.pynccl import PyNcclCommunicator
 from tests.common.repo import probe_findings
+from tests.common.weight_sync import offline_client
 
 _DRAIN_MARKER = "DRAIN_DEADLINE:"
 _FORMATION_MARKER = "FORMATION_DEADLINE:"
@@ -60,10 +64,16 @@ class _Stream:
     def wait_stream(self, other) -> None:
         pass
 
+    def wait_event(self, event) -> None:
+        pass
+
 
 class _Communicator:
     def __init__(self):
         self.aborted = False
+
+    def broadcast(self, tensor, *, stream=None) -> None:
+        pass
 
     def abort(self) -> None:
         self.aborted = True
@@ -185,13 +195,17 @@ def test_a_warm_up_that_passes_its_deadline_aborts_the_communicator(monkeypatch)
 def test_a_packed_drain_that_passes_its_deadline_aborts_the_communicator(monkeypatch):
     """A peer that stopped receiving leaves the broadcast queued on the pack stream, and only the abort ends it."""
     communicator = _Communicator()
-    monkeypatch.setattr(packed_broadcast, "CHUNK_SYNC_TIMEOUT_S", 0.0)
+    client = offline_client(VLLMWeightSyncClient)
+    client._transport = communicator
+    client._packed_streams = [_Stream() for _ in range(PACKED_NUM_BUFFERS)]
+    monkeypatch.setattr(client_base, "CHUNK_SYNC_TIMEOUT_S", 0.0)
     monkeypatch.setattr(torch.cuda, "Event", _PendingEvent)
+    monkeypatch.setattr(torch.cuda, "stream", lambda _stream: contextlib.nullcontext())
     monkeypatch.setattr(torch.cuda, "current_stream", lambda device=None: _Stream())
+    staged = StagedChunk([torch.ones(4)], [torch.ones(4)], ready=None)
+    client.send_staged(staged)
     with pytest.raises(RuntimeError, match="packed weight broadcast did not complete"):
-        broadcast_packed(
-            [torch.ones(4)], communicator, streams=[_Stream() for _ in range(PACKED_NUM_BUFFERS)], ready=None
-        )
+        client.release_send_buffers()
     assert communicator.aborted, "the drain deadline did not abort the communicator its broadcasts run on"
 
 

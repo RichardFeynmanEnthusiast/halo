@@ -212,7 +212,7 @@ def test_failed_start_weight_update_is_closed(server, client, monkeypatch):
 
 def test_start_weight_update_read_timeout_is_closed(server, client, monkeypatch):
     monkeypatch.setattr(wsc, "broadcast_packed", _no_op_producer)
-    real_request = requests.request
+    real_request = client._no_retry_session.request
 
     def timing_out_request(method, url, *args, **kwargs):
         if url.endswith("/start_weight_update"):
@@ -220,7 +220,7 @@ def test_start_weight_update_read_timeout_is_closed(server, client, monkeypatch)
             raise requests.exceptions.ReadTimeout("simulated lost reply")
         return real_request(method, url, *args, **kwargs)
 
-    monkeypatch.setattr(requests, "request", timing_out_request)
+    monkeypatch.setattr(client._no_retry_session, "request", timing_out_request)
 
     with pytest.raises(requests.exceptions.ReadTimeout):
         push(client, [("w", torch.zeros(4, dtype=torch.bfloat16))])

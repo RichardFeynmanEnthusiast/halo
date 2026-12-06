@@ -34,12 +34,13 @@ def _refill_freed_blocks(device: torch.device) -> list[torch.Tensor]:
 
 
 class _WireGroup:
-    """Keeps what the wire carries: a copy taken on the sending stream."""
+    """Keeps what the wire carries: a copy taken on the sending stream after a simulated NCCL delay."""
 
     def __init__(self):
         self.sent: list[torch.Tensor] = []
 
     def broadcast(self, tensor):
+        torch.cuda._sleep(_SLEEP_CYCLES)
         self.sent.append(tensor.clone())
 
     def abort(self):
@@ -52,17 +53,10 @@ def test_the_vllm_broadcast_holds_its_staged_buffers_for_the_pack_stream():
     expected = torch.cat([source.view(torch.uint8) for source in sources])
     streams = [torch.cuda.Stream() for _ in range(PACKED_NUM_BUFFERS)]
     group = _WireGroup()
-    drain = packed_broadcast.bounded_stream_sync
-
-    def drained_then_held_back(stream, **kwargs):
-        drain(stream, **kwargs)
-        with torch.cuda.stream(stream):
-            torch.cuda._sleep(_SLEEP_CYCLES)
 
     stager = PackedChunkStager()
     staged = stager.stage([(f"p{i}", s) for i, s in enumerate(sources)])
-    with mock.patch.object(packed_broadcast, "bounded_stream_sync", drained_then_held_back):
-        broadcast_packed(staged.wire, group, streams, ready=staged.ready)
+    broadcast_packed(staged.wire, group, streams, ready=staged.ready)
     stager.release()
     del sources, staged
     _overwrites = _refill_freed_blocks(device)

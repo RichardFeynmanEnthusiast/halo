@@ -13,6 +13,7 @@ from typing import Any, NamedTuple, NoReturn
 from urllib.parse import urlparse
 
 import requests
+import requests.adapters
 import torch
 import urllib3
 from requests.adapters import HTTPAdapter
@@ -27,7 +28,8 @@ from halo.weight_sync.chunking import (
 )
 from halo.weight_sync.clients.server_calls import AsyncCall, announced_wait, wait_announced, wait_for_calls
 from halo.weight_sync.staging import ChunkStager, StagedChunk
-from halo.weight_sync.transport.bounded_waits import CHUNK_SYNC_TIMEOUT_S
+from halo.weight_sync.transport.bounded_waits import CHUNK_SYNC_TIMEOUT_S, bounded_event_sync
+from halo.weight_sync.transport.packed_broadcast import PACKED_BUFFER_BYTES
 from halo.weight_sync.transport.rendezvous import RendezvousListener, open_group_rendezvous
 from halo.weight_sync.update_stream import UpdateStream
 
@@ -254,6 +256,15 @@ class WeightSyncClientBase(UpdateStream, ABC):
         self._session.mount("http://", adapter)
         self._session.mount("https://", adapter)
 
+        self._no_retry_session = requests.Session()
+        no_retry_adapter = requests.adapters.HTTPAdapter(
+            max_retries=Retry(total=0, connect=0, read=0, redirect=0, status=0, other=0),
+            pool_connections=4,
+            pool_maxsize=8,
+        )
+        self._no_retry_session.mount("http://", no_retry_adapter)
+        self._no_retry_session.mount("https://", no_retry_adapter)
+
         parsed = urlparse(base_url)
         if not parsed.hostname:
             raise ValueError(
@@ -347,7 +358,12 @@ class WeightSyncClientBase(UpdateStream, ABC):
 
     def release_send_buffers(self) -> None:
         """Release the staging the transport holds between syncs, which would pin the sync GPU."""
+        self._settle_pending_broadcasts()
         self.release_chunk_staging()
+
+    @property
+    def chunk_stager(self) -> ChunkStager:
+        return self._stager
 
     @property
     def layout_read_bound_s(self) -> float:
@@ -393,11 +409,9 @@ class WeightSyncClientBase(UpdateStream, ABC):
         """Send ``method`` to ``path``, raising on an error status unless ``check`` is off. ``retry`` goes over the
         retrying session; a blocking engine RPC must not, since a retry queues a second collective call."""
         url = f"{self.base_url}{path}"
+        session = self._session if retry else self._no_retry_session
         try:
-            if retry:
-                resp = self._session.request(method, url, timeout=timeout, **kwargs)
-            else:
-                resp = requests.request(method, url, timeout=timeout, **kwargs)
+            resp = session.request(method, url, timeout=timeout, **kwargs)
         except requests.exceptions.ConnectionError as e:
             # A body that stalls after the headers surfaces as a ConnectionError wrapping urllib3's read timeout,
             # which no bounded wait would name as an expiry.
@@ -628,7 +642,8 @@ class WeightSyncClientBase(UpdateStream, ABC):
             try:
                 # Both halves block until the other arrives, so they run concurrently and the first failure wins.
                 local_call = AsyncCall(
-                    self.prepare_local_formation(master_address, listener, world_size), name=self.FORMATION_STEP
+                    self.prepare_local_formation(master_address, listener, world_size),
+                    name=self.FORMATION_STEP,
                 )
                 wait_for_calls([server_call, local_call], timeout=GROUP_FORMATION_TIMEOUT_S)
                 self.adopt_transport(local_call)
@@ -670,7 +685,7 @@ class WeightSyncClientBase(UpdateStream, ABC):
             weights,
             device=self.sync_device,
             buffered_bytes=self._buffered_bytes,
-            budget=chunk_budget(self.sync_device, WEIGHT_SYNC_CHUNK_BYTES),
+            budget=chunk_budget(self.sync_device, WEIGHT_SYNC_CHUNK_BYTES, chunks_flushed=self._chunks_sent),
             flush=self.flush_chunk,
             owned=owned,
         )
@@ -680,6 +695,10 @@ class WeightSyncClientBase(UpdateStream, ABC):
         """Close an update the sync opened but cannot finish and drop the buffer; never raises. Once a chunk went
         out there is no state to return to, so the engine stays paused (:meth:`_mark_unusable`)."""
         self.drain_param_buffer()
+        self._join_pending_open(aborting=True)
+        self._pending_broadcast_events.clear()
+        self._pending_first_op = None
+        self._pending_first_op_bytes = 0
         if self._pending_declare is not None:
             pending, self._pending_declare = self._pending_declare, None
             wait_announced(pending, self.base_url, "its in-flight weight update", CLEANUP_TIMEOUT_S)
@@ -722,17 +741,24 @@ class WeightSyncClientBase(UpdateStream, ABC):
 
     def close_http_session(self) -> None:
         self._session.close()
+        self._no_retry_session.close()
 
     def _served_model_cards(self) -> list[dict]:
         return list(self.request("GET", "/v1/models", retry=True, timeout=HTTP_PROBE_TIMEOUT_S).json().get("data", []))
 
     def _start_collective_rpc(self, path: str, *, timeout: float, json: dict) -> AsyncCall:
         """A single-shot POST on a background thread, for a route answered once the engine's collective returned."""
-        return AsyncCall(name=path, fn=lambda: self.request("POST", path, retry=False, timeout=timeout, json=json))
+        return AsyncCall(
+            name=path,
+            fn=lambda: self.request("POST", path, retry=False, timeout=timeout, json=json),
+        )
 
     def _reset_buffer_state(self) -> None:
         super()._reset_buffer_state()
         self._pending_declare: AsyncCall | None = None
+        self._pending_broadcast_events: list[torch.cuda.Event] = []
+        self._pending_first_op: torch.cuda.Event | None = None
+        self._pending_first_op_bytes = 0
 
     def _start_engine_update(self) -> None:
         # Before the pause and the session, which unload a restarted engine's model: its first chunk would find no group.
@@ -853,14 +879,90 @@ class WeightSyncClientBase(UpdateStream, ABC):
         except Exception as e:  # a paused server wedges later rollouts, but so does raising
             logger.warning(f"Failed to resume paused {self.BACKEND_NAME} server {context}: {e}")
 
+    def _settle_pending_broadcasts(self) -> None:
+        events, self._pending_broadcast_events = self._pending_broadcast_events, []
+        self._pending_first_op = None
+        self._pending_first_op_bytes = 0
+        for ev in events:
+            bounded_event_sync(
+                ev,
+                timeout_s=CHUNK_SYNC_TIMEOUT_S,
+                what="packed weight broadcast",
+                abort=self.abort_transport,
+            )
+
+    def _can_early_declare_next_chunk(self) -> bool:
+        return (
+            self._pending_first_op is not None
+            and self._pending_first_op_bytes > PACKED_BUFFER_BYTES
+            and self._pending_declare is not None
+        )
+
+    def _wait_for_first_op_or_declare_error(self, first_op: torch.cuda.Event, pending: AsyncCall) -> None:
+        started = time.monotonic()
+        deadline = started + CHUNK_SYNC_TIMEOUT_S
+        try:
+            for _ in range(400):
+                if first_op.query() or not pending.is_alive():
+                    return
+                if time.monotonic() > deadline:
+                    raise RuntimeError(
+                        f"NCCL weight-sync packed weight broadcast did not complete within {CHUNK_SYNC_TIMEOUT_S:.0f}s"
+                    )
+            while not first_op.query():
+                if not pending.is_alive():
+                    return
+                now = time.monotonic()
+                if now > deadline:
+                    raise RuntimeError(
+                        f"NCCL weight-sync packed weight broadcast did not complete within {CHUNK_SYNC_TIMEOUT_S:.0f}s"
+                    )
+                time.sleep(0.00005 if now - started < 0.005 else 0.0005)
+        except RuntimeError:
+            self.abort_transport()
+            raise
+
+    def _broadcast_with_early_declare(self, chunk: list[tuple[str, torch.Tensor]], final: bool) -> None:
+        first_op = self._pending_first_op
+        self._pending_first_op = None
+        self._pending_first_op_bytes = 0
+        pending = self._pending_declare
+        if first_op is not None and pending is not None:
+            self._wait_for_first_op_or_declare_error(first_op, pending)
+        if pending is not None and not pending.is_alive() and pending.error is not None:
+            self._settle_pending_broadcasts()
+            self._settle_pending_declare()
+        declared = self.declare_chunk(chunk, final)
+        try:
+            self._settle_pending_broadcasts()
+            self._settle_pending_declare()
+        except BaseException:
+            self._pending_declare = self._pending_declare or declared
+            raise
+        try:
+            self.send_chunk(chunk)
+            if self._uses_pipelined_declare(chunk, final):
+                self._pending_declare = declared
+            else:
+                declared.wait(timeout=CHUNK_SYNC_TIMEOUT_S)
+                self._settle_pending_broadcasts()
+        except Exception as e:
+            self._fail_chunk(e, declared)
+
     def _broadcast_chunk(self, chunk: list[tuple[str, torch.Tensor]], final: bool) -> None:
         """Declare and broadcast one chunk, returning once the engine has it; ``final`` marks the last."""
         self.prepare_chunk_send(chunk)
         if self._pending_declare is not None:
             try:
                 self._stager.stage(chunk, snapshot_event=self._chunk_snapshot_event)
-            finally:
+            except BaseException:
                 self._settle_pending_declare()
+                raise
+            if self._can_early_declare_next_chunk():
+                self._broadcast_with_early_declare(chunk, final)
+                return
+            self._settle_pending_broadcasts()
+            self._settle_pending_declare()
         declared = self.declare_chunk(chunk, final)
         try:
             self.send_chunk(chunk)
@@ -868,6 +970,7 @@ class WeightSyncClientBase(UpdateStream, ABC):
                 self._pending_declare = declared
             else:
                 declared.wait(timeout=CHUNK_SYNC_TIMEOUT_S)
+                self._settle_pending_broadcasts()
         except Exception as e:
             self._fail_chunk(e, declared)
 
