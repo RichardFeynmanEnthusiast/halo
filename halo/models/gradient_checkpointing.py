@@ -14,11 +14,27 @@ from collections.abc import Callable
 import torch
 import torch.nn as nn
 from torch.utils._pytree import tree_leaves
+from torch.utils.checkpoint import CheckpointPolicy, create_selective_checkpoint_contexts
 from transformers.modeling_layers import GradientCheckpointingLayer
 
 logger = logging.getLogger(__name__)
 
 _local = threading.local()
+_ATTENTION_FORWARD_OP_PREFIXES = (
+    "aten::_scaled_dot_product_",
+    "aten::_flash_attention_forward",
+    "aten::_efficient_attention_forward",
+    "aten::_cudnn_attention_forward",
+    "flash_attn::",
+    "flash_attn_3::",
+    "flash_attn_4::",
+    "flash_attn_cute::",
+)
+_GEMM_OPS = (
+    torch.ops.aten.mm.default,
+    torch.ops.aten.addmm.default,
+    torch.ops.aten.bmm.default,
+)
 
 
 def _stack() -> list[RecomputeScope]:
@@ -211,12 +227,84 @@ def patch_layer_forward(owner: type, forward: Callable) -> None:
         GradientCheckpointingLayer.__init_subclass__.__func__(owner)
 
 
-def _declares_non_reentrant(checkpoint_func: Callable) -> bool:
-    """Read through :func:`scoped_checkpoint_func` to the ``partial`` transformers installs. A function that declares
-    nothing counts as reentrant, as the input it then gets changes no gradient under a non-reentrant one."""
+def declares_non_reentrant(checkpoint_func: Callable | None) -> bool:
+    """Read through wrappers to the ``partial`` transformers installs. A function declaring nothing counts as
+    reentrant."""
+    if checkpoint_func is None:
+        return False
     while (wrapped := getattr(checkpoint_func, "__wrapped__", None)) is not None:
         checkpoint_func = wrapped
     return getattr(checkpoint_func, "keywords", {}).get("use_reentrant") is False
+
+
+def _declares_non_reentrant(checkpoint_func: Callable) -> bool:
+    return declares_non_reentrant(checkpoint_func)
+
+
+def _is_attention_forward_op(op) -> bool:
+    packet = getattr(op, "_overloadpacket", None)
+    name = getattr(packet, "_qualified_op_name", "") or str(op)
+    return name.startswith(_ATTENTION_FORWARD_OP_PREFIXES) and "backward" not in name and "bwd" not in name
+
+
+def _matmul_weight_arg(op, args: tuple) -> torch.Tensor | None:
+    if op is torch.ops.aten.addmm.default:
+        arg = args[2] if len(args) > 2 else None
+    elif op in _GEMM_OPS:
+        arg = args[1] if len(args) > 1 else None
+    else:
+        return None
+    return arg if isinstance(arg, torch.Tensor) else None
+
+
+def make_frozen_lora_sac_policy(
+    tier: int, *, hidden_size: int, intermediate_size: int, min_weight_dim: int = 64
+) -> Callable:
+    """Selective activation checkpoint policy for frozen-base LoRA layers (``use_reentrant=False``). Tier 1 saves
+    attention projections, FlashAttention/SDPA, ``o_proj`` and ``mlp.down_proj``; Tier 2 also saves
+    ``mlp.gate_proj`` and ``mlp.up_proj``."""
+    if tier not in (1, 2):
+        raise ValueError(f"SAC tier must be 1 or 2, got {tier!r}")
+    mlp_expansion = intermediate_size > hidden_size
+
+    def policy_fn(_ctx, op, *args, **_kwargs) -> CheckpointPolicy:
+        if _is_attention_forward_op(op):
+            return CheckpointPolicy.MUST_SAVE
+        weight = _matmul_weight_arg(op, args)
+        if (
+            weight is not None
+            and not weight.requires_grad
+            and weight.ndim >= 2
+            and min(weight.shape[-2:]) > min_weight_dim
+        ):
+            out_dim = weight.shape[-1]
+            if tier == 2 or (out_dim < intermediate_size if mlp_expansion else out_dim <= hidden_size):
+                return CheckpointPolicy.MUST_SAVE
+        return CheckpointPolicy.PREFER_RECOMPUTE
+
+    return policy_fn
+
+
+def make_sac_context_fn(
+    tier: int, *, hidden_size: int, intermediate_size: int, min_weight_dim: int = 64
+) -> Callable:
+    """Context-manager factory for ``torch.utils.checkpoint.checkpoint(..., context_fn=...)``."""
+    policy_fn = make_frozen_lora_sac_policy(
+        tier, hidden_size=hidden_size, intermediate_size=intermediate_size, min_weight_dim=min_weight_dim
+    )
+    return functools.partial(create_selective_checkpoint_contexts, policy_fn)
+
+
+def wrap_checkpoint_func_with_sac(base_func: Callable, context_fn: Callable) -> Callable:
+    """Install ``context_fn`` on a non-reentrant checkpoint function, keeping ``__wrapped__`` and scope markers."""
+    if not declares_non_reentrant(base_func):
+        raise ValueError("Selective activation checkpointing requires use_reentrant=False.")
+
+    @functools.wraps(base_func)
+    def checkpoint_with_sac(function: Callable, *args, **kwargs):
+        return base_func(function, *args, context_fn=context_fn, **kwargs)
+
+    return checkpoint_with_sac
 
 
 def _with_gradient_carrying_input(layer: GradientCheckpointingLayer, args: tuple, kwargs: dict) -> tuple[tuple, dict]:

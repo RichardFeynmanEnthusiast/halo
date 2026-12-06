@@ -11,6 +11,11 @@ import torch
 from datasets import Dataset
 from transformers.modeling_layers import GradientCheckpointingLayer
 
+from halo.models.gradient_checkpointing import (
+    declares_non_reentrant,
+    make_sac_context_fn,
+    wrap_checkpoint_func_with_sac,
+)
 from halo.models.introspection.module_tree import backbone_with_layers, decoder_layers
 from halo.models.introspection.unwrapping import base_transformers_model
 
@@ -66,6 +71,19 @@ class GradientCheckpointingPlan:
     fingerprint: dict[str, Any]
     finished: bool = False
     version: int = RUN_PLAN_VERSION
+    layer_counts: tuple[int, int, int, int] | None = None
+
+
+@dataclass(frozen=True)
+class SacLayerSpec:
+    """Per-layer geometry for frozen-base LoRA two-tier selective activation checkpointing."""
+
+    num_layers: int
+    hidden_size: int
+    intermediate_size: int
+    tier1_output_elems_per_tok: int
+    tier2_only_output_elems_per_tok: int
+    min_weight_dim: int = 64
 
 
 def refusal_reasons(ctx: PlanContext) -> list[str]:
@@ -197,7 +215,12 @@ def recompute_floor_index(
 ) -> int:
     """One step more recompute than a plan the previous run ended before finishing on (an OOM, a crash or a
     preemption), so a plan never replays into the same OOM. 0 without a record for these inputs or a finished run."""
-    if record is None or record.finished or fingerprint_mismatches(record.fingerprint, fingerprint):
+    if (
+        record is None
+        or record.finished
+        or record.layer_counts is not None
+        or fingerprint_mismatches(record.fingerprint, fingerprint)
+    ):
         return 0
     policies = candidate_policies(num_layers)
     if record.every_n_layers not in policies:
@@ -206,6 +229,180 @@ def recompute_floor_index(
             f"{policies} the plan chooses from for {num_layers} layers."
         )
     return min(policies.index(record.every_n_layers) + 1, len(policies) - 1)
+
+
+def _checkpoint_func_of(layer: GradientCheckpointingLayer):
+    return getattr(layer, "_halo_base_checkpoint_func", getattr(layer, "_gradient_checkpointing_func", None))
+
+
+def resolve_sac_layer_spec(model: torch.nn.Module, *, min_weight_dim: int = 64) -> SacLayerSpec | None:
+    """Return :class:`SacLayerSpec` for non-reentrant frozen-base LoRA decoder layers, else ``None``."""
+    layers = plan_layers(model)
+    if not layers or not all(declares_non_reentrant(_checkpoint_func_of(layer)) for layer in layers):
+        return None
+    base = base_transformers_model(model)
+    config = getattr(base, "config", None)
+    text_config = config.get_text_config() if hasattr(config, "get_text_config") else config
+    hidden_size = getattr(text_config, "hidden_size", None)
+    intermediate_size = getattr(text_config, "intermediate_size", None)
+    num_heads = getattr(text_config, "num_attention_heads", None)
+    if not (hidden_size and intermediate_size and num_heads):
+        return None
+    head_dim = getattr(text_config, "head_dim", None) or (hidden_size // num_heads)
+    if not any(param.requires_grad for param in layers[0].parameters()):
+        return None
+    if any(
+        isinstance(mod, torch.nn.Linear) and min(mod.weight.shape) > min_weight_dim and mod.weight.requires_grad
+        for layer in layers
+        for mod in layer.modules()
+    ):
+        return None
+    mlp_expansion = intermediate_size > hidden_size
+    tier1_base_elems = tier2_only_elems = 0
+    for mod in layers[0].modules():
+        if (
+            isinstance(mod, torch.nn.Linear)
+            and min(mod.weight.shape) > min_weight_dim
+            and not mod.weight.requires_grad
+        ):
+            if mod.out_features < intermediate_size if mlp_expansion else mod.out_features <= hidden_size:
+                tier1_base_elems += mod.out_features
+            else:
+                tier2_only_elems += mod.out_features
+    if tier1_base_elems == 0:
+        return None
+    attn_elems = num_heads * head_dim + 2 * num_heads
+    return SacLayerSpec(
+        num_layers=len(layers),
+        hidden_size=hidden_size,
+        intermediate_size=intermediate_size,
+        tier1_output_elems_per_tok=tier1_base_elems + attn_elems,
+        tier2_only_output_elems_per_tok=tier2_only_elems,
+        min_weight_dim=min_weight_dim,
+    )
+
+
+def predict_sac_peak(step: StepMemory, spec: SacLayerSpec, counts: tuple[int, int, int, int]) -> int:
+    """Predicted peak allocated bytes for ``counts = (uncheckpointed, tier2_sac, tier1_sac, full_ckpt)`` ordered as
+    ``[full_ckpt, tier1_sac, tier2_sac, uncheckpointed]`` so backward frees heavier layers LIFO first."""
+    uncheckpointed, tier2_sac, tier1_sac, full_ckpt = counts
+    extra_u = max(0, step.layer_recompute_bytes - step.layer_input_bytes)
+    scale_t1 = spec.tier1_output_elems_per_tok / spec.hidden_size
+    scale_t2 = (spec.tier1_output_elems_per_tok + spec.tier2_only_output_elems_per_tok) / spec.hidden_size
+    extra_t1 = min(extra_u, int(1.05 * step.layer_input_bytes * scale_t1))
+    extra_t2 = min(extra_u, max(extra_t1, int(1.05 * step.layer_input_bytes * scale_t2)))
+    recomp_t1 = int(0.65 * step.layer_recompute_bytes)
+    recomp_t2 = int(0.30 * step.layer_recompute_bytes)
+    base_bwd = max(0, step.backward_peak - step.layer_recompute_bytes)
+    head_phase = step.head_phase_peak + uncheckpointed * extra_u + tier2_sac * extra_t2 + tier1_sac * extra_t1
+    bwd_u = (
+        base_bwd + uncheckpointed * extra_u + tier2_sac * extra_t2 + tier1_sac * extra_t1 if uncheckpointed > 0 else 0
+    )
+    bwd_t2 = base_bwd + tier2_sac * extra_t2 + tier1_sac * extra_t1 + recomp_t2 if tier2_sac > 0 else 0
+    bwd_t1 = base_bwd + tier1_sac * extra_t1 + recomp_t1 if tier1_sac > 0 else 0
+    bwd_f = step.backward_peak if full_ckpt > 0 else 0
+    return max(head_phase, bwd_u, bwd_t2, bwd_t1, bwd_f, step.peak)
+
+
+def resolve_sac_layer_plan(
+    step: StepMemory,
+    spec: SacLayerSpec,
+    budget_bytes: int,
+    floor_counts: tuple[int, int, int, int] | None = None,
+) -> tuple[tuple[int, int, int, int], int]:
+    """Choose granular ``(uncheckpointed, tier2_sac, tier1_sac, full_ckpt)`` counts from ``0..num_layers`` fitting
+    ``budget_bytes``, respecting an unfinished run's ``floor_counts``."""
+    num_layers = spec.num_layers
+
+    def allowed(counts: tuple[int, int, int, int]) -> bool:
+        if floor_counts is None:
+            return True
+        if floor_counts[:3] == (0, 0, 0):
+            return counts[:3] == (0, 0, 0)
+        return counts[:3] < floor_counts[:3]
+
+    best: tuple[int, int, int, int] = (0, 0, 0, num_layers)
+    best_pred = predict_sac_peak(step, spec, best)
+
+    for tier1 in range(1, num_layers + 1):
+        cand = (0, 0, tier1, num_layers - tier1)
+        if not allowed(cand):
+            continue
+        pred = predict_sac_peak(step, spec, cand)
+        if pred <= budget_bytes:
+            best, best_pred = cand, pred
+        else:
+            break
+
+    if best[2] == num_layers:
+        for tier2 in range(1, num_layers + 1):
+            cand = (0, tier2, num_layers - tier2, 0)
+            if not allowed(cand):
+                continue
+            pred = predict_sac_peak(step, spec, cand)
+            if pred <= budget_bytes:
+                best, best_pred = cand, pred
+            else:
+                break
+
+    if best[1] == num_layers:
+        for unckpt in range(1, num_layers + 1):
+            cand = (unckpt, num_layers - unckpt, 0, 0)
+            if not allowed(cand):
+                continue
+            pred = predict_sac_peak(step, spec, cand)
+            if pred <= budget_bytes:
+                best, best_pred = cand, pred
+            else:
+                break
+
+    return best, best_pred
+
+
+def apply_sac_layer_plan(
+    model: torch.nn.Module, counts: tuple[int, int, int, int], spec: SacLayerSpec
+) -> tuple[int, int, int, int]:
+    """Assign ``[full_ckpt, tier1_sac, tier2_sac, uncheckpointed]`` across text decoder layers."""
+    layers = plan_layers(model)
+    uncheckpointed, tier2_sac, tier1_sac, full_ckpt = counts
+    if not layers or uncheckpointed + tier2_sac + tier1_sac + full_ckpt != len(layers):
+        raise RuntimeError(f"Expected {sum(counts)} text decoder layers on {type(model).__name__}, got {len(layers)}.")
+    tier1_ctx = (
+        make_sac_context_fn(
+            1,
+            hidden_size=spec.hidden_size,
+            intermediate_size=spec.intermediate_size,
+            min_weight_dim=spec.min_weight_dim,
+        )
+        if tier1_sac > 0
+        else None
+    )
+    tier2_ctx = (
+        make_sac_context_fn(
+            2,
+            hidden_size=spec.hidden_size,
+            intermediate_size=spec.intermediate_size,
+            min_weight_dim=spec.min_weight_dim,
+        )
+        if tier2_sac > 0
+        else None
+    )
+    for index, layer in enumerate(layers):
+        base_func = getattr(layer, "_halo_base_checkpoint_func", layer._gradient_checkpointing_func)
+        layer._halo_base_checkpoint_func = base_func
+        if index < full_ckpt:
+            layer.gradient_checkpointing = True
+            layer._gradient_checkpointing_func = base_func
+        elif index < full_ckpt + tier1_sac:
+            layer.gradient_checkpointing = True
+            layer._gradient_checkpointing_func = wrap_checkpoint_func_with_sac(base_func, tier1_ctx)
+        elif index < full_ckpt + tier1_sac + tier2_sac:
+            layer.gradient_checkpointing = True
+            layer._gradient_checkpointing_func = wrap_checkpoint_func_with_sac(base_func, tier2_ctx)
+        else:
+            layer.gradient_checkpointing = False
+            layer._gradient_checkpointing_func = base_func
+    return counts
 
 
 def plan_layers(model: torch.nn.Module) -> list[GradientCheckpointingLayer]:

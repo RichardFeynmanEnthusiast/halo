@@ -21,12 +21,14 @@ from halo.distributed.parallelism_config import ParallelismConfig
 from halo.hardware import detect_gpu_model
 from halo.models.gradient_checkpointing import in_backward_pass
 from halo.models.gradient_checkpointing_plan import (
+    CHECKPOINTING_OFF,
     PLAN_OFF_REMEDY,
     RUN_PLAN_VERSION,
     GradientCheckpointingPlan,
     PlanContext,
     StepMemory,
     apply_checkpointing_policy,
+    apply_sac_layer_plan,
     candidate_policies,
     fingerprint_mismatches,
     plan_budget_bytes,
@@ -35,6 +37,8 @@ from halo.models.gradient_checkpointing_plan import (
     refusal_reasons,
     reject_unplannable_run,
     resolve_policy,
+    resolve_sac_layer_plan,
+    resolve_sac_layer_spec,
 )
 from halo.models.introspection.loops import is_looped
 from halo.runtime.consensus import (
@@ -202,7 +206,49 @@ def _read_gradient_checkpointing_plan(path: str) -> GradientCheckpointingPlan | 
                 f"{path} has record version {raw.get('version')!r}, not {RUN_PLAN_VERSION}: it sets no floor here."
             )
         return None
+    if raw.get("layer_counts") is not None:
+        raw["layer_counts"] = tuple(raw["layer_counts"])
     return GradientCheckpointingPlan(**raw)
+
+
+def _sac_floor_from_record(
+    record: GradientCheckpointingPlan | None, fingerprint: dict, num_layers: int
+) -> tuple[int, int, int, int] | None:
+    if (
+        record is None
+        or record.finished
+        or record.layer_counts is None
+        or fingerprint_mismatches(record.fingerprint, fingerprint)
+    ):
+        return None
+    if len(record.layer_counts) != 4 or sum(record.layer_counts) != num_layers:
+        raise ValueError(
+            f"The checkpointing plan record names layer_counts={record.layer_counts}, which does not sum to "
+            f"{num_layers} layers."
+        )
+    return record.layer_counts
+
+
+def restore_sac_floor_counts(
+    output_dir: str, fingerprint: dict, num_layers: int
+) -> tuple[int, int, int, int] | None:
+    """COLLECTIVE: the tightest unfinished SAC ``layer_counts`` across ranks for these inputs, or ``None``."""
+    path = os.path.join(output_dir, RUN_PLAN_FILE)
+    guard = DeferredRankFailure(f"Reading {path} (delete it on every node to plan without its floor)", ValueError)
+    record = guard.run(lambda: _read_gradient_checkpointing_plan(path))
+    local = guard.run(lambda: _sac_floor_from_record(record, fingerprint, num_layers))
+    guard.reject()
+    base = num_layers + 1
+    sentinel = base**3
+    code = sentinel if local is None else (local[0] * base + local[1]) * base + local[2]
+    world_code = rank_min([code])[0]
+    if world_code >= sentinel:
+        return None
+    unckpt = world_code // (base * base)
+    rem = world_code % (base * base)
+    tier2 = rem // base
+    tier1 = rem % base
+    return (unckpt, tier2, tier1, num_layers - unckpt - tier2 - tier1)
 
 
 def restore_recompute_floor(output_dir: str, fingerprint: dict, num_layers: int) -> int:
@@ -296,11 +342,13 @@ class GradientCheckpointingPlanCallback(TrainerCallback):
         *,
         total_device_bytes: int,
         floor_index: int = 0,
+        floor_counts: tuple[int, int, int, int] | None = None,
         reader: MemoryReader = CUDA_MEMORY,
     ):
         self.context = context
         self.total_device_bytes = total_device_bytes
         self.floor_index = floor_index
+        self.floor_counts = floor_counts
         self.reader = reader
         self.plan: GradientCheckpointingPlan | None = None
         self._steps_begun = 0
@@ -326,20 +374,35 @@ class GradientCheckpointingPlanCallback(TrainerCallback):
         )
         world = step_memory_across_ranks(reading)
         budget = plan_budget_bytes(world, self.total_device_bytes, self.context.ep_group_size)
-        every_n, predicted = resolve_policy(world, self.context.num_layers, budget, self.floor_index)
-        self.plan = GradientCheckpointingPlan(every_n_layers=every_n, fingerprint=self.context.fingerprint)
-        agree_plan(self.plan)
-        apply_checkpointing_policy(model, every_n)
-        save_gradient_checkpointing_plan(args.output_dir, self.plan)
-        if is_global_main_process():
-            gib = 2**30
+        sac_spec = resolve_sac_layer_spec(model)
+        if sac_spec is not None:
+            counts, predicted = resolve_sac_layer_plan(world, sac_spec, budget, floor_counts=self.floor_counts)
+            every_n = CHECKPOINTING_OFF if counts[0] == sac_spec.num_layers else 1
+            self.plan = GradientCheckpointingPlan(
+                every_n_layers=every_n, fingerprint=self.context.fingerprint, layer_counts=counts
+            )
+            agree_plan(self.plan)
+            apply_sac_layer_plan(model, counts, sac_spec)
+            mode_detail = (
+                f"uncheckpointed={counts[0]}, tier2_sac={counts[1]}, tier1_sac={counts[2]}, full_ckpt={counts[3]}"
+            )
+            floor = f", floored below {self.floor_counts}" if self.floor_counts is not None else ""
+        else:
+            every_n, predicted = resolve_policy(world, self.context.num_layers, budget, self.floor_index)
+            self.plan = GradientCheckpointingPlan(every_n_layers=every_n, fingerprint=self.context.fingerprint)
+            agree_plan(self.plan)
+            apply_checkpointing_policy(model, every_n)
+            mode_detail = f"every_n_layers={every_n} (0 = off)"
             floor = (
                 f", floored at every_n_layers={candidate_policies(self.context.num_layers)[self.floor_index]}"
                 if self.floor_index
                 else ""
             )
+        save_gradient_checkpointing_plan(args.output_dir, self.plan)
+        if is_global_main_process():
+            gib = 2**30
             logger.info(
-                f"Checkpointing plan at step {state.global_step}: every_n_layers={every_n} (0 = off{floor}), "
+                f"Checkpointing plan at step {state.global_step}: {mode_detail}{floor}, "
                 f"predicted peak {predicted / gib:.2f} GiB allocated against a {budget / gib:.2f} GiB budget (fully "
                 f"checkpointed: peak {world.peak / gib:.2f} GiB, reserved {world.reserved_peak / gib:.2f} GiB, one "
                 f"layer's activations {world.layer_recompute_bytes / gib:.3f} GiB)."
@@ -397,4 +460,7 @@ def build_gradient_checkpointing_plan_callback(
         "gradient_checkpointing_plan: auto plans one policy for every rank; set it to off on a mixed cluster.",
     )
     floor_index = restore_recompute_floor(training_config.output_dir, fingerprint, context.num_layers)
-    return GradientCheckpointingPlanCallback(context, total_device_bytes=total_device_bytes, floor_index=floor_index)
+    floor_counts = restore_sac_floor_counts(training_config.output_dir, fingerprint, context.num_layers)
+    return GradientCheckpointingPlanCallback(
+        context, total_device_bytes=total_device_bytes, floor_index=floor_index, floor_counts=floor_counts
+    )

@@ -11,7 +11,7 @@ from peft import LoraConfig, get_peft_model
 from torch import nn
 from transformers.models.muse_glimmer import modeling_muse_glimmer as glimmer
 
-from halo.data.collators.padded import GLIMMER_EMPTY_LABELS, MuseGlimmerTextBatch
+from halo.data.collators.padded import GLIMMER_ALL_ATTENDED, GLIMMER_EMPTY_LABELS, MuseGlimmerTextBatch
 from halo.model_loading.checkpoint_coverage import verify_checkpoint_coverage
 from halo.model_loading.liger import cross_entropy, frozen_head
 from halo.models.families.muse_glimmer import apply_muse_glimmer_patches, glimmer_text_load
@@ -226,6 +226,55 @@ def test_host_collator_preserves_single_row_varlen_and_attention_mask():
     assert result[GLIMMER_EMPTY_LABELS] is True
     batch["labels"][0, -1] = 3
     assert collator([])[GLIMMER_EMPTY_LABELS] is False
+
+
+def test_host_collator_stamps_all_attended_only_on_unpadded_multi_row_batches():
+    mask = torch.ones(2, 4, dtype=torch.long)
+    batch = {
+        "input_ids": torch.arange(8).view(2, 4),
+        "attention_mask": mask,
+        "labels": torch.ones(2, 4, dtype=torch.long),
+    }
+    collator = MuseGlimmerTextBatch(lambda _: dict(batch), special_token_ids=(0, 1))
+    result = collator([])
+    assert result["attention_mask"] is mask
+    assert result[GLIMMER_ALL_ATTENDED] is True
+
+    padded = {**batch, "attention_mask": torch.tensor([[1, 1, 1, 0], [1, 1, 1, 1]])}
+    assert GLIMMER_ALL_ATTENDED not in MuseGlimmerTextBatch(lambda _: dict(padded), special_token_ids=(0, 1))([])
+
+    packed = {**batch, "position_ids": torch.tensor([[0, 1, 0, 1], [0, 1, 2, 3]])}
+    assert GLIMMER_ALL_ATTENDED not in MuseGlimmerTextBatch(lambda _: dict(packed), special_token_ids=(0, 1))([])
+
+
+def test_glimmer_forward_pops_all_attended_and_passes_none_mask_preserving_input_dict():
+    apply_muse_glimmer_patches()
+    torch.manual_seed(5)
+    model = get_peft_model(tiny_family_model(_FAMILY), _lora_config()).train()
+    backbone = hidden_state_backbone(model)
+    head, transform = cross_entropy.resolve_fused_head(model)
+    mask = torch.ones(2, 6, dtype=torch.long)
+    ids = torch.randint(3, 20, (2, 6))
+    labels = ids.clone()
+    labels[:, :2] = -100
+
+    backbone_calls = []
+    hook = backbone.register_forward_pre_hook(lambda _, args, kw: backbone_calls.append(dict(kw)), with_kwargs=True)
+    inputs_with_flag = {"input_ids": ids, "attention_mask": mask, GLIMMER_ALL_ATTENDED: True}
+    with hook:
+        loss_fast, _ = _glimmer_token_nll(model, head, transform, inputs_with_flag, labels, None, dense=True)
+        out_direct = model(input_ids=ids, attention_mask=mask, use_cache=False, **{GLIMMER_ALL_ATTENDED: True})
+        loss_ref, _ = _glimmer_token_nll(
+            model, head, transform, {"input_ids": ids, "attention_mask": mask}, labels, None, dense=True
+        )
+    assert inputs_with_flag["attention_mask"] is mask
+    assert inputs_with_flag[GLIMMER_ALL_ATTENDED] is True
+    assert len(backbone_calls) == 3
+    assert backbone_calls[0]["attention_mask"] is None and GLIMMER_ALL_ATTENDED not in backbone_calls[0]
+    assert backbone_calls[1]["attention_mask"] is None and GLIMMER_ALL_ATTENDED not in backbone_calls[1]
+    assert backbone_calls[2]["attention_mask"] is mask
+    assert out_direct.logits is not None
+    torch.testing.assert_close(loss_fast, loss_ref)
 
 
 def test_uniform_rows_are_checked_across_the_actual_split():

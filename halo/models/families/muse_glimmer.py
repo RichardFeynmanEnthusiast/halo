@@ -122,6 +122,11 @@ def supports_glimmer_hidden_state(model: nn.Module) -> bool:
 def _capture_hidden_state(original):
     @functools.wraps(original)
     def forward(self, *args, glimmer_hidden_state: GlimmerHiddenState | None = None, **kwargs):
+        if kwargs.pop("_all_attended", False) and kwargs.get("pixel_values") is None:
+            if len(args) >= 2:
+                args = (args[0], None, *args[2:])
+            else:
+                kwargs["attention_mask"] = None
         if glimmer_hidden_state is None:
             return original(self, *args, **kwargs)
         # This path is called with keyword inputs by SFT, through the outer PEFT/AMP forward.

@@ -11,9 +11,10 @@ from trl.trainer.sft_trainer import DataCollatorForLanguageModeling as TRLDataCo
 from halo.data.completion_spans import mask_batch_to_completion_spans, resolve_span_bounds
 from halo.data.turn_markers import resolve_eos_token_ids, tokenize_response_template, warn_if_pad_equals_eos
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
-from halo.models.segment_markers import single_row_varlen_kwargs
+from halo.models.segment_markers import positions_restart, single_row_varlen_kwargs
 
 GLIMMER_EMPTY_LABELS = "_halo_glimmer_empty_labels"
+GLIMMER_ALL_ATTENDED = "_all_attended"
 
 
 def labels_have_no_signal(labels: torch.Tensor, special_token_ids: tuple[int, ...]) -> bool:
@@ -36,6 +37,19 @@ class MuseGlimmerTextBatch:
         labels = batch.get("labels")
         if isinstance(labels, torch.Tensor) and labels.device.type == "cpu":
             batch[GLIMMER_EMPTY_LABELS] = labels_have_no_signal(labels, self.special_token_ids)
+        attention_mask = batch.get("attention_mask")
+        if (
+            isinstance(attention_mask, torch.Tensor)
+            and attention_mask.device.type == "cpu"
+            and attention_mask.ndim == 2
+            and attention_mask.shape[0] > 1
+            and "pixel_values" not in batch
+            and "pixel_attention_mask" not in batch
+            and bool(attention_mask.all())
+        ):
+            position_ids = batch.get("position_ids")
+            if position_ids is None or not positions_restart(position_ids):
+                batch[GLIMMER_ALL_ATTENDED] = True
         return batch
 
 
