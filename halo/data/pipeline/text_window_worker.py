@@ -128,7 +128,7 @@ def _check_packable_columns(columns: list[pa.Array]) -> None:
             raise ValueError("All columns must have values of the same length.")
 
 
-class _SegmentTree:
+class SegmentTree:
     """Segment tree matching TRL's ``_SegmentTree`` for Best-Fit-Decreasing bin capacity lookup."""
 
     def __init__(self, maxval: int) -> None:
@@ -201,7 +201,7 @@ def _pack_bfd_arrow(examples: pa.Table, seq_length: int, overflow: str) -> pa.Ta
     examples = examples.append_column("seq_lengths", lengths)
     sorted_pairs = pc.make_struct(lengths, np.arange(len(examples))).sort("descending", by=0)
 
-    segment_tree = _SegmentTree(seq_length)
+    segment_tree = SegmentTree(seq_length)
     segment_tree.add(seq_length)
     space_to_bin: dict[int, deque[dict[str, Any]]] = defaultdict(deque)
     bins: list[dict[str, Any]] = []

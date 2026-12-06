@@ -18,6 +18,7 @@ from halo.data.render_columns import (
     resolve_declared_render_columns,
 )
 from halo.data.sources.corpus import build_corpus, placeholder_test_split, resolve_dataset_ratios, subset_dataset_dict
+from halo.data.sources.local_parquet import is_local_parquet_file, load_local_parquet
 from halo.data.sources.paths import (
     DATA_FILE_BUILDERS,
     METADATA_FILE,
@@ -58,7 +59,7 @@ _DEFAULT_DATA_SEED = 42
 _UNDECLARED = object()
 
 
-def load_dataset_from_source(path: str) -> Dataset | DatasetDict:
+def load_dataset_from_source(path: str, *, keep_local_parquet_in_memory: bool = False) -> Dataset | DatasetDict:
     """S3 URI, Hub (``id:config`` suffix) or local path, auto-detected."""
     source_type, _bucket, key = parse_dataset_source(path)
 
@@ -90,6 +91,8 @@ def load_dataset_from_source(path: str) -> Dataset | DatasetDict:
         if is_global_main_process():
             logger.info(f"Loading dataset from local {'file' if builder else 'path'}: {key}")
         try:
+            if keep_local_parquet_in_memory and is_local_parquet_file(key):
+                return DatasetDict({"train": load_local_parquet(key)})
             if builder is not None:
                 return load_dataset(builder, data_files=key, keep_in_memory=False)
             return load_from_disk(key, keep_in_memory=False)

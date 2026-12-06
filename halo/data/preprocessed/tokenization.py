@@ -46,7 +46,13 @@ from halo.data.pipeline.text_rows import (
 )
 from halo.data.pipeline.text_window_worker import pack_arrow_table
 from halo.data.pipeline.vlm_rows import build_vlm_history
+from halo.data.preprocessed.local_tokenizer import LocalTokenizer
 from halo.data.preprocessed.metadata import PreprocessingConfig
+from halo.data.preprocessed.packed_text_bake import (
+    bake_packed_parquet_split_in_memory,
+    tokenize_local_parquet_dataset,
+)
+from halo.data.sources.local_parquet import LocalParquetDataset
 from halo.data.turn_markers import resolve_eos_token_ids, tokenize_response_template
 from halo.data.vlm_render import (
     VLM_GRID_COLUMNS,
@@ -456,6 +462,16 @@ def tokenize_dataset(
     ``train_on_completions_only``; resolves unset terminators. Refuses ``reasoning_effort_field`` under a template
     that renders no level, as run setup does, since a run training the baked rows renders none of them."""
     reject_unrendered_reasoning_effort(tokenizer, config.reasoning_effort_field)
+    if config.mode == "text" and isinstance(dataset, LocalParquetDataset) and isinstance(tokenizer, LocalTokenizer):
+        mask_flag = (not config.pack_sequences) if include_attention_mask is None else include_attention_mask
+        fast_tokenized = tokenize_local_parquet_dataset(
+            dataset, tokenizer, config, split_name, include_attention_mask=mask_flag
+        )
+        if fast_tokenized is not None:
+            fast_tokenized = _bake_labels(fast_tokenized, tokenizer, config, split_name, eos_token_ids)
+            _reject_fully_masked_labels(fast_tokenized, split_name)
+            return fast_tokenized
+
     tokenizer = resolve_tokenizer_backend(tokenizer, config.tokenizer_backend)
     if config.mode != "text" and eos_token_ids is None:
         eos_token_ids = resolve_label_eos_token_ids(config, tokenizer)
@@ -522,6 +538,11 @@ def bake_packed_text_split(
     """Single-pool batched tokenization and packing in memory, preserving ``PACK_BATCH_ROWS`` pack boundaries."""
     pack_arrow_table(pa.table({}), config.max_length, config.packing_strategy)
     reject_unrendered_reasoning_effort(tokenizer, config.reasoning_effort_field)
+    if isinstance(split_data, LocalParquetDataset) and isinstance(tokenizer, LocalTokenizer):
+        fast_packed = bake_packed_parquet_split_in_memory(split_data, tokenizer, config, split_name)
+        if fast_packed is not None:
+            return fast_packed
+
     tokenizer = resolve_tokenizer_backend(tokenizer, config.tokenizer_backend)
 
     logger.info(f"Tokenizing {split_name} split ({len(split_data)} examples)...")

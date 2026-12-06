@@ -12,7 +12,7 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
-from datasets import Dataset
+from datasets import Dataset, load_from_disk
 from datasets.table import InMemoryTable, MemoryMappedTable
 from trl.data_utils import pack_dataset
 
@@ -21,10 +21,12 @@ from halo.data.pipeline.coordinated_map import scratch_dataset_maps
 from halo.data.pipeline.rejected_rows import build_rejection_row
 from halo.data.pipeline.text_rows import encode_text_batch_table, resolve_fast_backend
 from halo.data.pipeline.text_window_worker import pack_wrapped_with_document_lengths
-from halo.data.preprocessed.metadata import PreprocessingConfig, _PackingStrategy
+from halo.data.preprocessed.local_tokenizer import LocalTokenizer, load_preparation_tokenizer
+from halo.data.preprocessed.metadata import PreprocessingConfig, _PackingStrategy, load_preprocessed_metadata
 from halo.data.preprocessed.preparation import preprocess_dataset
 from halo.data.preprocessed.prepare_dataset_tool import PrepareDatasetArguments, load_input_dataset
 from halo.data.preprocessed.tokenization import _filter_non_empty_texts, tokenize_dataset
+from halo.data.sources.local_parquet import LocalParquetDataset
 from tests.common.tiny_models import word_level_tokenizer
 
 _WORDS = tuple(f"w{i}" for i in range(64))
@@ -301,7 +303,7 @@ def test_fast_backend_cache_tracks_added_tokens_and_split_special_tokens(tokeniz
 
 
 def test_load_input_dataset_scopes_in_memory_parquet_to_non_vlm_text(tmp_path, monkeypatch):
-    """Single-file ``InMemoryTable`` parquet shortcut activates only for non-VLM ``mode='text'``."""
+    """Single-file ``LocalParquetDataset`` shortcut activates only for non-VLM ``mode='text'``."""
     monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "cache"))
     parquet_path = tmp_path / "sample.parquet"
     pq.write_table(pa.table({"text": ["hello world", "second doc"]}), parquet_path)
@@ -311,9 +313,123 @@ def test_load_input_dataset_scopes_in_memory_parquet_to_non_vlm_text(tmp_path, m
     chat_ds = load_input_dataset(args, PreprocessingConfig(model_name_or_path="m", mode="chat", is_vlm=False))
     vlm_ds = load_input_dataset(args, PreprocessingConfig(model_name_or_path="m", mode="text", is_vlm=True))
 
-    assert isinstance(text_ds["train"].data, InMemoryTable)
+    assert isinstance(text_ds["train"], LocalParquetDataset)
+    assert not text_ds["train"].is_materialized
+    assert isinstance(text_ds["train"].materialize().data, InMemoryTable)
     assert isinstance(chat_ds["train"].data, MemoryMappedTable)
     assert isinstance(vlm_ds["train"].data, MemoryMappedTable)
+
+
+def test_local_tokenizer_nemotron_special_map_and_zero_materialize_vocab_size(tmp_path, tokenizer):
+    """``LocalTokenizer`` supports Nemotron-style ``special_tokens_map.json`` and computes ``len`` without HF load."""
+    tok_dir = tmp_path / "tok"
+    tokenizer.save_pretrained(str(tok_dir))
+    cfg_path = tok_dir / "tokenizer_config.json"
+    cfg_json = json.loads(cfg_path.read_text(encoding="utf-8"))
+    cfg_json.update(
+        {
+            "tokenizer_class": "PreTrainedTokenizerFast",
+            "add_bos_token": False,
+            "add_eos_token": False,
+            "add_prefix_space": False,
+            "extra_special_tokens": {},
+            "model_input_names": ["input_ids", "attention_mask"],
+        }
+    )
+    cfg_path.write_text(json.dumps(cfg_json), encoding="utf-8")
+    (tok_dir / "special_tokens_map.json").write_text(
+        json.dumps(
+            {
+                "eos_token": {
+                    "content": tokenizer.eos_token,
+                    "lstrip": False,
+                    "normalized": False,
+                    "rstrip": False,
+                    "single_word": False,
+                },
+                "pad_token": {
+                    "content": tokenizer.pad_token,
+                    "lstrip": False,
+                    "normalized": False,
+                    "rstrip": False,
+                    "single_word": False,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    prep_cfg = PreprocessingConfig(model_name_or_path=str(tok_dir), mode="text")
+    local_tok = load_preparation_tokenizer(prep_cfg)
+    assert isinstance(local_tok, LocalTokenizer)
+    assert local_tok.supports_raw_tokenizer
+    assert local_tok.inspect_raw_tokenizer_header() is not None
+    assert len(local_tok) == len(tokenizer)
+    assert local_tok._local_tokenizer is None
+
+    # A conflicting special_tokens_map.json entry must disable the raw bypass.
+    (tok_dir / "special_tokens_map.json").write_text(json.dumps({"eos_token": "<other_eos>"}), encoding="utf-8")
+    mismatched_tok = load_preparation_tokenizer(prep_cfg)
+    assert isinstance(mismatched_tok, LocalTokenizer)
+    assert not mismatched_tok.supports_raw_tokenizer
+
+
+@pytest.mark.parametrize("num_proc", [1, 3], ids=["p1", "p3"])
+def test_direct_single_shard_parquet_bake_and_empty_row_fallback(tmp_path, monkeypatch, tokenizer, num_proc: int):
+    """Fused single-shard Parquet IPC stream bake and empty-row fallback match TRL ``pack_dataset`` bit-for-bit."""
+    monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "cache"))
+    tok_dir = tmp_path / "tok"
+    tokenizer.save_pretrained(str(tok_dir))
+
+    # 1. Non-empty Parquet corpus: exercises direct zero-copy IPC stream write without materializing AutoTokenizer.
+    non_empty_docs = [doc if doc else "w0 w1" for doc in _corpus()]
+    clean_pq = tmp_path / "clean.parquet"
+    pq.write_table(pa.table({"text": non_empty_docs}), clean_pq)
+    out_clean = tmp_path / "out-clean"
+    cfg_clean = PreprocessingConfig(
+        model_name_or_path=str(tok_dir),
+        mode="text",
+        text_field="text",
+        max_length=_MAX_LENGTH,
+        pack_sequences=True,
+        packing_strategy="bfd",
+        append_eos=True,
+        num_shards=1,
+        num_proc=num_proc,
+    )
+    ds_clean = load_input_dataset(PrepareDatasetArguments(input=str(clean_pq), output=str(out_clean)), cfg_clean)
+    lt_clean = load_preparation_tokenizer(cfg_clean)
+    with scratch_dataset_maps(str(tmp_path / "scratch-clean")):
+        preprocess_dataset(ds_clean, lt_clean, cfg_clean, output_dir=str(out_clean))
+
+    assert not ds_clean["train"].is_materialized
+    assert isinstance(lt_clean, LocalTokenizer) and lt_clean._local_tokenizer is None
+    assert not (out_clean / "train" / "shard_index.json").exists()
+    assert (out_clean / "dataset_dict.json").is_file()
+    assert (out_clean / "train" / "state.json").is_file()
+    assert (out_clean / "train" / "dataset_info.json").is_file()
+
+    meta_clean = load_preprocessed_metadata(str(out_clean))
+    loaded_clean = load_from_disk(str(out_clean))["train"]
+    assert meta_clean.tokenizer_vocab_size == len(tokenizer)
+    assert meta_clean.total_train_examples == len(loaded_clean)
+    assert set(loaded_clean.column_names) == {"input_ids", "seq_lengths"}
+    got_clean = [{k: row[k] for k in loaded_clean.column_names} for row in loaded_clean]
+    assert got_clean == _reference_packed(non_empty_docs, tokenizer, strategy="bfd", append_eos=True)
+
+    # 2. Parquet corpus with empty strings across the 1,000-row boundary: aborts raw windowing and falls back cleanly.
+    mixed_docs = _corpus()
+    mixed_pq = tmp_path / "mixed.parquet"
+    pq.write_table(pa.table({"text": mixed_docs}), mixed_pq)
+    out_mixed = tmp_path / "out-mixed"
+    ds_mixed = load_input_dataset(PrepareDatasetArguments(input=str(mixed_pq), output=str(out_mixed)), cfg_clean)
+    lt_mixed = load_preparation_tokenizer(cfg_clean)
+    with scratch_dataset_maps(str(tmp_path / "scratch-mixed")):
+        preprocess_dataset(ds_mixed, lt_mixed, cfg_clean, output_dir=str(out_mixed))
+
+    loaded_mixed = load_from_disk(str(out_mixed))["train"]
+    got_mixed = [{k: row[k] for k in loaded_mixed.column_names} for row in loaded_mixed]
+    assert got_mixed == _reference_packed(mixed_docs, tokenizer, strategy="bfd", append_eos=True)
 
 
 def test_standalone_workers_do_not_import_halo_or_torch(tmp_path, tokenizer):

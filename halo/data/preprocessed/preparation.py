@@ -10,6 +10,7 @@ from datasets import Dataset, DatasetDict
 from halo.data.chat_render import resolve_final_turn_closers
 from halo.data.pipeline.coordinated_map import coordinated_pack, is_scratch_map_scope, resolve_map_num_proc
 from halo.data.preprocessed.metadata import PreprocessedDatasetMetadata, PreprocessingConfig, is_chat_bake
+from halo.data.preprocessed.packed_text_bake import bake_packed_parquet_split_to_disk
 from halo.data.preprocessed.shard_index import SHARD_INDEX_FILE, ShardIndex, ShardInfo, write_stamped_sidecar
 from halo.data.preprocessed.tokenization import (
     bake_packed_text_split,
@@ -211,6 +212,42 @@ def preprocess_dataset(
 
     # The VLM tokenization takes the processor itself; the metadata needs the tokenizer it wraps.
     tokenizer = resolve_tokenizer(tokenizer_or_processor) if config.is_vlm else tokenizer_or_processor
+
+    if (
+        output_dir is not None
+        and config.num_shards == 1
+        and not config.is_vlm
+        and config.mode == "text"
+        and config.pack_sequences
+        and config.packing_strategy == "bfd"
+        and not config.train_on_completions_only
+        and test_data is None
+        and train_data is not None
+        and is_scratch_map_scope()
+    ):
+        baked_train = bake_packed_parquet_split_to_disk(train_data, tokenizer, config, output_dir, "train")
+        if baked_train is not None:
+            metadata = PreprocessedDatasetMetadata(
+                model_name=config.model_name_or_path,
+                tokenizer_vocab_size=len(tokenizer),
+                rendered_chat_template=None,
+                eos_token_ids=None,
+                final_turn_closer_ids=None,
+                max_length=config.max_length,
+                packed=True,
+                packing_strategy=config.packing_strategy,
+                train_on_completions_only=False,
+                is_vlm=False,
+                has_pixel_values=False,
+                num_shards=1,
+                total_train_examples=len(baked_train),
+                total_test_examples=0,
+                config=asdict(config),
+            )
+            write_stamped_sidecar(os.path.join(output_dir, METADATA_FILE), metadata)
+            logger.info(f"Saved metadata to {os.path.join(output_dir, METADATA_FILE)}")
+            return {"train": baked_train, "test": None, "metadata": metadata}
+
     # Before any tokenization pass: the set reads the model config, and an unreadable one would surface only later.
     eos_token_ids = (
         resolve_label_eos_token_ids(config, tokenizer) if is_chat_bake(config.mode, config.is_vlm) else None
