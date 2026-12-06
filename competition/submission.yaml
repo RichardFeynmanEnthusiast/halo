@@ -31,10 +31,10 @@ track: "opt-gpt-oss"
 partner_tracks: ["modal"]
 
 # One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
-title: "Zero-copy snapshot elision, double-buffered slab staging, and pipelined vLLM chunk declarations"
+title: "Batched P2P EP/FSDP2 weight gathers, slab-staged 256 MiB wire buffers, and pipelined vLLM sync"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
-description: "Trainer-side weight sync to vLLM previously copied every freshly gathered EP expert tensor into a new snapshot, allocated a temporary packed buffer per chunk via torch.cat, synchronized the host on every chunk's snapshot event, and blocked the trainer on each chunk's /update_weights HTTP reply before gathering or staging the next chunk. _HubForwarder in halo/trainers/grpo/rollout/weight_push.py now marks freshly materialized tensors that own their storage with owned=True to skip the redundant snapshot copy. PackedChunkStager in halo/weight_sync/staging.py packs multi-tensor chunks into double-buffered reusable device slabs on a dedicated staging stream (passing large single-tensor chunks straight through). UpdateStream and WeightSyncClientBase replace middle-chunk host event synchronizations with CUDA stream waits and pipeline vLLM /update_weights declarations by one chunk so EP expert gather and slab packing overlap with vLLM's NCCL receive and load_weights."
+description: "Trainer-side vLLM weight sync now caches a per-model _WeightPushPlan in halo/trainers/grpo/rollout/weight_push.py, skips snapshot copies when _HubForwarder forwards freshly materialized tensors that own their storage (owned=True), interleaves GLU (gate, up) projections locally on each EP rank before gathering all expert tensors of a layer in 1 dist.batch_isend_irecv call (1 < ep_size <= 8, expert_tp_size == 1), gates collective_side_stream with 1 entry fence, raises default gather-ahead from 1 to 3 layers with a 10-slot event-gated destination buffer pool on >= 120 GiB GPUs, and batches 1-D FSDP2 Shard(0) dense DTensors (1 < mesh_size <= 8, 16-byte aligned, 256 MiB windows below 120 GiB and 1 window up to 16 GiB on >= 120 GiB GPUs) on collective_side_stream once EP gathers are queued. PackedChunkStager and packed_broadcast cut wire buffers from 1 GiB to 256 MiB across 2 alternating CUDA streams and 2 reusable staging slabs (passing single-tensor groups >= 64 MiB straight through and partitioning contiguous tensors > 256 MiB first when no co-load group pins order), enqueue NCCL broadcasts without blocking the host thread, and replace 1 ms and 5 ms polling waits with 400-query spins, 50 us and 500 us sleeps, and Condition wakeups. On >= 120 GiB sync GPUs with HALO_WEIGHT_SYNC_CHUNK_MB unset, chunk_budget uses a 1.5 GiB fast-start chunk 0 followed by 6 GiB steady chunks (4 GiB chunk-unaware floor; 1 GiB below 120 GiB), while UpdateStream and VLLMWeightSyncClient overlap server quiesce via async begin_open_update(), reuse a persistent Retry(total=0) keep-alive HTTP session, and pipeline /update_weights declarations 1 chunk ahead with early next-chunk dispatch once a chunk's first > 256 MiB broadcast completes."
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
@@ -58,7 +58,7 @@ run:
   config: "scripts/benchmarks/reference/configs/gpt-oss-20b-online-grpo-ep2.yaml"        # path of the configuration it uses, if any
   gpus: 3           # GPUs it needs, 1 to 8, on one node
   hardware: "H200"  # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. You are ranked per type.
-  minutes: 9        # slowest of six measured launches was 482.58 s; rounded up
+  minutes: 9        # single-launch runtime ceiling in minutes on 3x H200
 
 # ------------------------------------------------------------------------------------------------------------
 # 3. What you measured                                                                          (every track)
@@ -70,19 +70,19 @@ run:
 result:
   metric: "seconds per weight sync"        # what you measured, for example "tokens per second per GPU" or "task success"
   unit: "seconds"
-  baseline: 0.8906664848327637    # headline number WITHOUT your change (base commit, or the base model)
-  value: 0.5199464857578278       # the same WITH it
+  baseline: 0.784066    # headline number WITHOUT your change (base commit, or the base model)
+  value: 0.380600       # the same WITH it
   repeats: 3     # how many times you measured each side. At least 3.
   seed: 42
-  conditions: "Official row gpt-oss-20b-weight-sync-ep2; 3 H200 GPUs (1 vLLM 0.32.0 server GPU, 2 EP=2 trainer GPUs); seed/data_seed 42; 20 steps with steps 3-20 scored by rl_metrics.py --sync. Base seconds/sync by repeat: 0.8987804949, 0.8906664848, 0.8536153138 (median 0.8906664848; spread 0.0451651812, 5.07%). Change: 0.5285661817, 0.5137430429, 0.5199464858 (median 0.5199464858; spread 0.0148231387, 2.85%). Median speedup 1.7129964510x. All launches completed and were scored."    # anything else that fixes the measurement: batch size, context length, sampling settings
+  conditions: "Official row gpt-oss-20b-weight-sync-ep2; 3 H200 GPUs (1 vLLM 0.32.0 server GPU, 2 EP=2 trainer GPUs); seed and data_seed 42; 20 steps with steps 3-20 scored by rl_metrics.py --sync across 6 interleaved launches. Base seconds/sync by repeat: 0.786813, 0.784066, 0.783013 (median 0.784066; spread 0.003800 s, 0.48%). Change seconds/sync by repeat: 0.377694, 0.380600, 0.387791 (median 0.380600; spread 0.010097 s, 2.65%). Median speedup 2.060079x (+106.00%, unrounded ratio 2.060079331666747). First-sync seconds by repeat: base 1.433835, 1.317980, 1.215175 (3-repeat median 1.317980 s); change 0.791503, 0.782000, 0.820336 (3-repeat median 0.791503 s; 0.782000 s on median step-sync repeat 2). All 6 launches completed and passed scoring."    # anything else that fixes the measurement: batch size, context length, sampling settings
   # Every point you measured, slowdowns included, and every point your category requires. A submission that
   # leaves one out isn't judged. For SFT step time the required points are sequence lengths 1k, 2k, 4k, 8k,
   # 16k and 32k, each at batch size 1 and at the largest batch that fits. Long-context work also needs 64k
   # and 128k.
   points:
   - label: "weight sync, EP=2"
-    baseline: 0.8906664848327637
-    value: 0.5199464857578278
+    baseline: 0.784066
+    value: 0.380600
 
 # ------------------------------------------------------------------------------------------------------------
 # 4. Optimization tracks                                                                         (opt-* only)
@@ -163,8 +163,8 @@ artifacts:
 agents:
   - {name: "Antigravity", model: "Gemini"}          # coding agents used: - {name: "Claude Code", model: "..."}
   - {name: "Codex", model: "GPT-6"}
-notes: "Official measurement used the reference config on base db5cca3f2f529557a50dc9c76d116469dfbbdb32 and change 3c00ae88357517a72b39fd3e08795c887789709e. Exact-push test completed with return code 0; unchanged weights had max difference 0.0 across 411 forwarded tensors, and all ten checks passed. Median vLLM startup peak activation and CUDA graph memory were 0.97 GiB and 0.72 GiB on both sides (0 MiB difference)."           # free form: anything else the judges should know
-limitations: "Trainer-side changes only; the vLLM 0.32.0 server image was unchanged. The first chunk remains synchronous so a failed open can be replayed before weights reach the server. Live dense parameters and slices into multi-expert 3D banks keep defensive snapshots. The 4 GiB chunk budget applies only to GPUs with at least 120 GiB when HALO_WEIGHT_SYNC_CHUNK_MB is unset; smaller GPUs keep the 1 GiB default. Multi-node weight sync was not tested."     # free form: where it does not help, what it costs, what you did not test
+notes: "Official Round 2 measurement ran the unmodified reference config on base db5cca3f2f529557a50dc9c76d116469dfbbdb32 and head 79f4e431a18df00f29543eaa8cc7d164840296d9 (recorded in competition/artifacts/gpt-oss-20b-weight-sync-ep2/summary.json). Fresh-server test_weight_push_exact.py on 79f4e431a18df00f29543eaa8cc7d164840296d9 (gpt_oss, vllm, EP=2) completed in 184.04 s with return code 0. Outside competition/, the diff touches 24 files (15 in halo/, 6 in tests/, 3 in agent-docs/) with 2269 insertions and 436 deletions."           # free form: anything else the judges should know
+limitations: "Trainer-side changes only; the vLLM 0.32.0 server image is unchanged. Chunk 0 completes snapshots before joining open_weight_update and stays synchronous on /update_weights so a failed open remains replayable before weights reach the server. Live dense parameters and slices into multi-expert 3D banks keep defensive snapshots. Batched P2P EP expert gather applies to 1 < ep_size <= 8 with expert_tp_size == 1 over NCCL, and batched P2P dense gather applies to 1-D FSDP2 Shard(0) DTensors with 1 < mesh_size <= 8 when export conversions and PEFT folds are not active together. Large-first (> 256 MiB) wire partitioning runs only on vLLM when no co-load group is active. Fast-start 1.5 GiB -> 6 GiB chunking, default gather-ahead of 3 layers, and the 10-slot EP layer buffer pool apply only on CUDA sync GPUs with at least 120 GiB when HALO_WEIGHT_SYNC_CHUNK_MB is unset; smaller GPUs keep 1 GiB chunks and gather-ahead 1. Multi-node weight sync was not tested."     # free form: where it does not help, what it costs, what you did not test
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.
