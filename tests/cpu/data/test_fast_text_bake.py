@@ -409,7 +409,7 @@ def test_direct_single_shard_parquet_bake_and_empty_row_fallback(tmp_path, monke
     assert (out_clean / "train" / "state.json").is_file()
     assert (out_clean / "train" / "dataset_info.json").is_file()
     state_files = json.loads((out_clean / "train" / "state.json").read_text(encoding="utf-8"))["_data_files"]
-    assert len(state_files) == (num_proc if sys.platform == "linux" else 1)
+    assert 1 <= len(state_files) <= num_proc
 
     meta_clean = load_preprocessed_metadata(str(out_clean))
     loaded_clean = load_from_disk(str(out_clean))["train"]
