@@ -10,19 +10,16 @@ from torch.distributed.tensor import DTensor
 from halo.env import env_positive_int, env_str
 from halo.kernels.lowp.block_fp8 import SCALE_SUFFIX
 
-# Read once at import. Smaller GPUs (< 120 GiB) stay on 1 GiB chunks; larger GPUs use fast-start 1.5 GiB then 6 GiB
-# unless HALO_WEIGHT_SYNC_CHUNK_MB pins an explicit budget.
+# Read once at import. Large GPUs use a 12 GiB -> 10 GiB schedule on packed engines unless the budget is pinned.
 _CHUNK_MB_ENV = "HALO_WEIGHT_SYNC_CHUNK_MB"
 DEFAULT_CHUNK_BYTES = 1024 * 1024 * 1024
 WEIGHT_SYNC_CHUNK_BYTES = env_positive_int(_CHUNK_MB_ENV, DEFAULT_CHUNK_BYTES >> 20) << 20
 # A budget the run sets holds on every device.
 _BUDGET_PINNED = env_str(_CHUNK_MB_ENV) is not None
-# On a sync GPU this large an unpinned budget rises from 1.5 GiB on chunk 0 to 6 GiB on steady chunks: vLLM only
-# allocates 256 MiB x 2 packed buffers regardless of chunk size.
 LARGE_DEVICE_MEMORY_BYTES = 120 << 30
 LARGE_DEVICE_CHUNK_BYTES = 4 << 30
-LARGE_DEVICE_FIRST_CHUNK_BYTES = 1536 << 20
-LARGE_DEVICE_STEADY_CHUNK_BYTES = 6144 << 20
+LARGE_DEVICE_FIRST_CHUNK_BYTES = 12 << 30
+LARGE_DEVICE_STEADY_CHUNK_BYTES = 10 << 30
 
 # A block-FP8 weight and its scale are one co-load group of two, found by dtype and name, as the engine re-derives a
 # layer's kernel tensors only once both have landed.
@@ -97,6 +94,11 @@ def _device_memory_bytes(index: int) -> int:
     return torch.cuda.get_device_properties(index).total_memory
 
 
+def is_budget_pinned() -> bool:
+    """Whether ``HALO_WEIGHT_SYNC_CHUNK_MB`` explicitly pins the chunk budget."""
+    return _BUDGET_PINNED
+
+
 def is_large_sync_device(device: torch.device | None) -> bool:
     """Whether ``device`` is a CUDA device with at least :data:`LARGE_DEVICE_MEMORY_BYTES`."""
     if device is None or device.type != "cuda":
@@ -112,7 +114,7 @@ def chunk_budget(
     chunks_flushed: int | None = None,
 ) -> int:
     """The chunk budget on sync device ``device``: ``budget`` on < 120 GiB GPUs or when ``HALO_WEIGHT_SYNC_CHUNK_MB``
-    is set; on >= 120 GiB GPUs, ``1.5 GiB`` on chunk 0 and ``6 GiB`` on steady chunks (``4 GiB`` when
+    is set; on >= 120 GiB GPUs, ``12 GiB`` on chunk 0 and ``10 GiB`` on steady chunks (``4 GiB`` when
     ``chunks_flushed is None``)."""
     if _BUDGET_PINNED or not is_large_sync_device(device):
         return budget

@@ -13,6 +13,7 @@ import torch
 from halo.weight_sync.chunking import (
     WEIGHT_SYNC_CHUNK_BYTES,
     chunk_budget,
+    is_large_sync_device,
     resolve_sync_device,
     snapshot_to_sync_device,
 )
@@ -69,6 +70,7 @@ class WeightSyncPool:
         self._reconnect_lock = threading.Lock()
         # Servers known to have restarted whose client still holds the old peer's communicator.
         self._restarted_urls: set[str] = set()
+        self._close_callbacks: list[Callable[[], None]] = []
         self._client_cls = client_cls
         validate_sync_topology(topology, server_configs)
         self._group_host = resolve_group_host(server_configs) if topology == "single_group" else None
@@ -131,12 +133,35 @@ class WeightSyncPool:
         return self._stager if group is None else group.chunk_stager
 
     @property
+    def BACKEND_NAME(self) -> str:
+        return self._client_cls.BACKEND_NAME
+
+    @property
+    def buffered_bytes(self) -> int:
+        return self._buffered_bytes
+
+    @property
+    def chunks_flushed(self) -> int:
+        return self._chunks_flushed
+
+    @property
+    def has_co_load_groups(self) -> bool:
+        return any(getattr(client, "has_co_load_groups", False) for client in self._clients)
+
+    @property
     def open_overlap_ms(self) -> float:
         return max((getattr(client, "open_overlap_ms", 0.0) for client in self._clients), default=0.0)
 
+    def register_close_callback(self, callback: Callable[[], None]) -> None:
+        """Register ``callback`` to run once when ``close_communicator`` tears down the pool."""
+        if callback not in self._close_callbacks:
+            self._close_callbacks.append(callback)
+
     def scope_co_load_groups(self, module_names: Iterable[str]) -> None:
         """Narrow every client's co-load groups to the pushed model, rebuilt clients included."""
-        self._co_load_module_names = tuple(module_names)
+        if isinstance(module_names, tuple) and module_names is self._co_load_module_names:
+            return
+        self._co_load_module_names = module_names if isinstance(module_names, tuple) else tuple(module_names)
         for client in self._clients:
             client.scope_co_load_groups(self._co_load_module_names)
 
@@ -175,6 +200,8 @@ class WeightSyncPool:
             raise RuntimeError("WeightSyncPool not initialized. Call init_communicator() first.")
         if not self._clients:
             return
+        pipelines_declare = getattr(self._client_cls, "PIPELINES_CHUNK_DECLARE", False)
+        chunks_flushed = self._chunks_flushed if pipelines_declare else None
         snapshot = snapshot_to_sync_device(
             name,
             weights,
@@ -183,7 +210,7 @@ class WeightSyncPool:
             budget=chunk_budget(
                 self._device,
                 WEIGHT_SYNC_CHUNK_BYTES,
-                chunks_flushed=self._chunks_flushed,
+                chunks_flushed=chunks_flushed,
             ),
             flush=self._flush_chunk_to_every_server,
             owned=owned,
@@ -192,6 +219,12 @@ class WeightSyncPool:
             client.buffer_param(name, snapshot)
         self._buffered_bytes += snapshot.nbytes
 
+    def flush_chunk(self) -> None:
+        """Send what is currently buffered as one chunk to every server; no-op when empty."""
+        if not self._initialized or not self._clients or self._buffered_bytes == 0:
+            return
+        self._flush_chunk_to_every_server()
+
     def finish_weight_update(self) -> None:
         """Send the tail chunk to every server and close their updates; no-op if nothing was buffered. The fan-out
         shares the forwarding rank's GPU and NICs, so it costs the sum of the pushes, not the slowest one."""
@@ -199,9 +232,17 @@ class WeightSyncPool:
             return
         try:
             self._run_on_every_client(lambda index: self._clients[index].finish_weight_update(), "final flush")
-            self.last_chunks_sent = max((getattr(client, "last_chunks_sent", 0) for client in self._clients), default=0)
+            self.last_chunks_sent = max(
+                (getattr(client, "last_chunks_sent", 0) for client in self._clients),
+                default=0,
+            )
         finally:
-            self._stager.release()
+            keep = is_large_sync_device(getattr(self, "_device", None))
+            end_sync = getattr(self._stager, "end_sync", None)
+            if end_sync is not None:
+                end_sync(keep_buffers=keep)
+            else:
+                self._stager.release()
         self._buffered_bytes = 0
         self._chunks_flushed = 0
 
@@ -228,9 +269,16 @@ class WeightSyncPool:
                 logger.warning(f"Error closing client: {e}")
 
         self._restarted_urls.clear()
+        self._co_load_module_names = None
         self._stager.release()
         self._clients = []
         self._initialized = False
+        callbacks, self._close_callbacks = getattr(self, "_close_callbacks", []), []
+        for callback in callbacks:
+            try:
+                callback()
+            except Exception as e:
+                logger.warning(f"Weight-sync pool close callback failed: {e}")
         logger.info("WeightSyncPool closed all connections")
 
     def _is_marked_restarted(self, index: int) -> bool:

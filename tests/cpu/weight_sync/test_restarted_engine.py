@@ -36,7 +36,9 @@ def test_a_restarted_engine_is_refused_before_it_is_touched(monkeypatch):
     with pytest.raises(RuntimeError, match="restarted after this client's group formed"):
         client._open_update()
 
-    assert posts == []
+    assert VLLMWeightSyncClient.SESSION_OPEN_ENDPOINT not in posts
+    assert posts == [VLLMWeightSyncClient.PAUSE_ENDPOINT, VLLMWeightSyncClient.RESUME_ENDPOINT]
+    assert not client._paused
     assert client.can_replay_sync, "the pool reconnects and replays only a sync that sent nothing"
 
 

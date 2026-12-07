@@ -4,7 +4,7 @@ needs ``NCCL_CUMEM_ENABLE=1``; SGLang otherwise turns cuMem off and the first cr
 import logging
 import re
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from functools import partial
 from typing import NoReturn
 from urllib.parse import urlparse
@@ -409,12 +409,20 @@ class SGLangWeightSyncClient(WeightSyncClientBase):
             },
         )
 
-    def send_staged(self, staged: StagedChunk) -> None:
+    def send_staged(
+        self,
+        staged: StagedChunk,
+        *,
+        prev_done_events: Sequence[torch.cuda.Event] = (),
+    ) -> None:
         """The engine replies on queueing its receives; the sends settle two chunks later, or on failure."""
         self._settle_inflight(keep=_INFLIGHT_CHUNKS - 1)
         if self._send_stream is None:
             self._send_stream = torch.cuda.Stream(device=self.sync_device)
+        prior_done = prev_done_events or self._consume_prev_chunk_done_events()
         with torch.cuda.stream(self._send_stream):
+            for prev_ev in prior_done:
+                self._send_stream.wait_event(prev_ev)
             if staged.ready is not None:
                 self._send_stream.wait_event(staged.ready)
             for tensor in staged.wire:

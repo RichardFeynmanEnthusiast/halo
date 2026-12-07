@@ -3,7 +3,7 @@ packed broadcasts into a layerwise reload. The vllm package is never imported.""
 
 import logging
 import re
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from functools import partial
 from typing import NoReturn
 
@@ -30,7 +30,12 @@ from halo.weight_sync.clients.base import (
 from halo.weight_sync.clients.server_calls import AsyncCall, announced_wait
 from halo.weight_sync.staging import PackedChunkStager, StagedChunk
 from halo.weight_sync.transport.bounded_waits import CHUNK_SYNC_TIMEOUT_S
-from halo.weight_sync.transport.packed_broadcast import PACKED_BUFFER_BYTES, PACKED_NUM_BUFFERS, broadcast_packed
+from halo.weight_sync.transport.packed_broadcast import (
+    PACKED_BUFFER_BYTES,
+    PACKED_NUM_BUFFERS,
+    broadcast_packed,
+    packed_num_buffers,
+)
 from halo.weight_sync.transport.pynccl import PyNcclCommunicator, UniqueIdStore
 from halo.weight_sync.transport.rendezvous import RendezvousListener
 
@@ -295,6 +300,7 @@ class VLLMWeightSyncClient(WeightSyncClientBase):
         self, master_address: str, port: int, world_size: int, rank_offset: int, group_name: str | None
     ) -> AsyncCall:
         """The engine keeps one group, so ``group_name`` has nothing to name."""
+        self._packed_num_buffers = packed_num_buffers(self._sync_device)
         # Told before the store is built, as the master blocks until every worker joined.
         return self._start_collective_rpc(
             "/init_weight_transfer_engine",
@@ -308,7 +314,7 @@ class VLLMWeightSyncClient(WeightSyncClientBase):
                     # Read once per connection; unset, the engine receives tensor by tensor.
                     "packed": True,
                     "packed_buffer_size_bytes": PACKED_BUFFER_BYTES,
-                    "packed_num_buffers": PACKED_NUM_BUFFERS,
+                    "packed_num_buffers": self._packed_num_buffers,
                 }
             },
         )
@@ -332,6 +338,7 @@ class VLLMWeightSyncClient(WeightSyncClientBase):
 
     def _reset_transport_state(self) -> None:
         self._unique_id_store: UniqueIdStore | None = None
+        self._packed_num_buffers = PACKED_NUM_BUFFERS
         # Created once on the communicator's device; flushes are serialized.
         self._packed_streams: list[torch.cuda.Stream] | None = None
 
@@ -353,9 +360,13 @@ class VLLMWeightSyncClient(WeightSyncClientBase):
         """Everything that can refuse the chunk runs first, as the RPC holds the engine in its collective."""
         communicator = self._require_communicator()
         device = communicator.device
-        if self._packed_streams is None and torch.device(device).type == "cuda":
+        needs_streams = self._packed_streams is None or len(self._packed_streams) != self._packed_num_buffers
+        if needs_streams and torch.device(device).type == "cuda":
             with torch.cuda.device(device):
-                self._packed_streams = [torch.cuda.Stream() for _ in range(PACKED_NUM_BUFFERS)]
+                existing = list(self._packed_streams or ())
+                while len(existing) < self._packed_num_buffers:
+                    existing.append(torch.cuda.Stream())
+                self._packed_streams = existing[: self._packed_num_buffers]
         # A copy made on a pack stream would stay in that stream's pool, so the producer copies nothing.
         misplaced = [name for name, param in chunk if param.device != device]
         if misplaced:
@@ -374,27 +385,28 @@ class VLLMWeightSyncClient(WeightSyncClientBase):
             json={"update_info": {"names": names, "dtype_names": dtype_names, "shapes": shapes}},
         )
 
-    def send_staged(self, staged: StagedChunk) -> None:
+    def send_staged(
+        self,
+        staged: StagedChunk,
+        *,
+        prev_done_events: Sequence[torch.cuda.Event] = (),
+    ) -> None:
+        prior_done = prev_done_events or self._consume_prev_chunk_done_events()
         first_op_events: list[torch.cuda.Event] = []
-        events = (
-            broadcast_packed(
-                staged.wire,
-                group=self._transport,
-                streams=self._packed_streams,
-                ready=staged.ready,
-                first_op_events=first_op_events,
-            )
-            or ()
+        wire_events: list[torch.cuda.Event] | None = [] if staged.tracks_wire_reads else None
+        raw_events = broadcast_packed(
+            staged.wire,
+            group=self._transport,
+            streams=self._packed_streams,
+            ready=staged.ready,
+            prev_done_events=prior_done,
+            first_op_events=first_op_events,
+            wire_events=wire_events,
         )
-        for ev in events:
-            staged.add_reader(ev)
+        events = raw_events or ()
+        staged.add_packed_readers(events, wire_events or ())
         self._pending_broadcast_events = list(events)
-        if first_op_events and staged.wire:
-            self._pending_first_op = first_op_events[0]
-            self._pending_first_op_bytes = staged.wire[0].nbytes
-        else:
-            self._pending_first_op = None
-            self._pending_first_op_bytes = 0
+        self._pending_first_op = first_op_events[0] if first_op_events else None
         logger.debug(f"Streamed {len(staged.wire)} packed buffers to vLLM")
 
     def _fail_chunk(self, error: Exception, declared: AsyncCall) -> NoReturn:

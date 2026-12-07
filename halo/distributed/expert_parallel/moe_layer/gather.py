@@ -140,6 +140,11 @@ class ExpertGather:
         self._device = device
         self._ready = ready
 
+    @property
+    def ready_event(self) -> torch.cuda.Event | None:
+        """Completion CUDA event recorded on the gather stream, ``None`` when synchronous."""
+        return self._ready
+
     def finish(self) -> dict:
         """The hub-layout tensors on ``device``; ``{}`` where nothing was retained."""
         gathered, self._gathered = self._gathered, {}
@@ -254,6 +259,7 @@ class EPGatherMixin:
         retain: bool = True,
         dst: int | None = None,
         stream: torch.cuda.Stream | None = None,
+        prep_stream: torch.cuda.Stream | None = None,
         sync_caller: bool = True,
         alloc_dst: Callable[[str, tuple[int, ...], torch.dtype, torch.device], torch.Tensor] | None = None,
         send_scratch: dict[str, torch.Tensor] | None = None,
@@ -276,9 +282,10 @@ class EPGatherMixin:
         caller = torch.cuda.current_stream() if (stream is not None and sync_caller) else None
         group, ep_size = self.ep_config.dispatch_ep_group, self.ep_config.ep_size
         p2p = _can_use_p2p_gather(group, ep_size, self.expert_tp_size, dst)
-        with torch.cuda.stream(stream) if stream is not None else contextlib.nullcontext():
+        active_prep = prep_stream if (prep_stream is not None and stream is not None) else stream
+        with torch.cuda.stream(active_prep) if active_prep is not None else contextlib.nullcontext():
             if caller is not None:
-                stream.wait_stream(caller)
+                active_prep.wait_stream(caller)
             local = {}
             for attr, param in self._base_expert_named_params():
                 local[attr] = materialize_dtensor(param.data)
@@ -318,6 +325,52 @@ class EPGatherMixin:
                                 gb, _ = local.pop(f"{g_name}_bias"), local.pop(f"{u_name}_bias")
                                 local["gate_up_proj_bias"] = _shape_marker_like(gb, (*gb.shape[:-1], 2 * gb.shape[-1]))
                     retain = False
+            if (
+                active_prep is not stream
+                and p2p
+                and retain
+                and pre_interleave_oom is None
+                and dst is not None
+                and get_global_rank() == dst
+            ):
+                dst_group_rank = dist.get_group_rank(group, dst)
+                try:
+                    for attr, tensor in list(local.items()):
+                        if attr in pre_allocated:
+                            continue
+                        full_shape = (tensor.shape[0] * ep_size, *tensor.shape[1:])
+                        dst_buf = (
+                            alloc_dst(attr, full_shape, tensor.dtype, tensor.device)
+                            if alloc_dst is not None
+                            else torch.empty(full_shape, dtype=tensor.dtype, device=tensor.device)
+                        )
+                        local_e = tensor.shape[0]
+                        local_slice = dst_buf[dst_group_rank * local_e : (dst_group_rank + 1) * local_e]
+                        local_slice.copy_(tensor, non_blocking=True)
+                        pre_allocated[attr] = dst_buf
+                        local[attr] = local_slice
+                except torch.cuda.OutOfMemoryError as exc:
+                    pre_interleave_oom = exc
+                    pre_allocated.clear()
+                    if torch.cuda.is_available():
+                        torch.cuda.empty_cache()
+                    retain = False
+            prep_ev: torch.cuda.Event | None = None
+            if active_prep is not stream and stream is not None:
+                for tensor in local.values():
+                    if tensor.is_cuda and tensor.untyped_storage().nbytes() > 0:
+                        tensor.record_stream(stream)
+                for tensor in pre_allocated.values():
+                    if tensor.is_cuda:
+                        tensor.record_stream(stream)
+                prep_ev = torch.cuda.Event()
+                prep_ev.record(active_prep)
+
+        with torch.cuda.stream(stream) if stream is not None else contextlib.nullcontext():
+            if caller is not None and active_prep is not stream:
+                stream.wait_stream(caller)
+            if prep_ev is not None:
+                stream.wait_event(prep_ev)
             gathered = self._gather_expert_tensors(
                 local,
                 retain=retain,

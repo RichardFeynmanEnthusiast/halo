@@ -6,10 +6,19 @@ from collections.abc import Sequence
 
 import torch
 
+from halo.weight_sync.chunking import is_large_sync_device
 from halo.weight_sync.transport.pynccl import PyNcclCommunicator
 
 PACKED_BUFFER_BYTES = 256 * 1024 * 1024
 PACKED_NUM_BUFFERS = 2
+LARGE_DEVICE_PACKED_NUM_BUFFERS = 4
+# Well above NCCL's eager threshold, so completion proves the peer entered ncclBroadcast.
+FIRST_GATE_MIN_BYTES = 32 * 1024 * 1024
+
+
+def packed_num_buffers(device: torch.device | None) -> int:
+    """Packed wire-buffer ring width on ``device``: 4 on >= 120 GiB CUDA devices, 2 otherwise."""
+    return LARGE_DEVICE_PACKED_NUM_BUFFERS if is_large_sync_device(device) else PACKED_NUM_BUFFERS
 
 
 def allocate_send_buffer(
@@ -38,7 +47,7 @@ def hold_for_stream(tensor: torch.Tensor, stream: torch.cuda.Stream) -> None:
 def split_packed_groups(
     tensors: Sequence[torch.Tensor], buffer_size_bytes: int = PACKED_BUFFER_BYTES
 ) -> list[list[torch.Tensor]]:
-    """Contiguous ``uint8`` 1D views of ``tensors`` grouped into wire buffers closing once past ``buffer_size_bytes``."""
+    """Contiguous ``uint8`` 1D views of ``tensors`` grouped into wire buffers that close past ``buffer_size_bytes``."""
     groups: list[list[torch.Tensor]] = [[]]
     size = 0
     for tensor in tensors:
@@ -61,22 +70,31 @@ def pack_tensors(tensors: Sequence[torch.Tensor], buffer_size_bytes: int = PACKE
 def broadcast_packed(
     buffers: Sequence[torch.Tensor],
     group: PyNcclCommunicator,
-    streams: list[torch.cuda.Stream],
+    streams: Sequence[torch.cuda.Stream],
     *,
     ready: torch.cuda.Event | None,
+    prev_done_events: Sequence[torch.cuda.Event] = (),
     first_op_events: list[torch.cuda.Event] | None = None,
+    wire_events: list[torch.cuda.Event] | None = None,
 ) -> list[torch.cuda.Event]:
-    """Enqueue each of ``buffers`` as one NCCL broadcast on ``streams`` in turn without blocking the CPU thread,
-    returning one completion CUDA event per active stream. ``ready`` (recorded by the packing) gates the first op on
-    each stream; ``first_op_events``, when provided, receives an event recorded immediately after ``buffers[0]``."""
-    if len(streams) != PACKED_NUM_BUFFERS:
-        raise ValueError(f"streams must match PACKED_NUM_BUFFERS ({PACKED_NUM_BUFFERS}), got {len(streams)}")
+    """Enqueue each of ``buffers`` as one NCCL broadcast across ``streams`` without blocking the CPU thread, returning
+    one completion CUDA event per active stream. Every stream waits on ``prev_done_events`` first so consecutive chunks
+    preserve FIFO order on the shared communicator; ``first_op_events`` records after the first buffer exceeding
+    :data:`FIRST_GATE_MIN_BYTES`. When supplied, ``wire_events`` records each buffer's completion."""
+    num_streams = len(streams)
+    if num_streams < 1:
+        raise ValueError("streams must be non-empty")
     if not buffers:
         return []
-    waited_ready = [False] * PACKED_NUM_BUFFERS
-    active_count = min(len(buffers), PACKED_NUM_BUFFERS)
+    if prev_done_events:
+        for stream in streams:
+            for prev_ev in prev_done_events:
+                stream.wait_event(prev_ev)
+    waited_ready = [False] * num_streams
+    active_count = min(len(buffers), num_streams)
+    recorded_first_gate = False
     for index, buffer in enumerate(buffers):
-        stream_idx = index % PACKED_NUM_BUFFERS
+        stream_idx = index % num_streams
         stream = streams[stream_idx]
         with torch.cuda.stream(stream):
             if ready is not None and not waited_ready[stream_idx]:
@@ -84,10 +102,17 @@ def broadcast_packed(
                 waited_ready[stream_idx] = True
             hold_for_stream(buffer, stream)
             group.broadcast(buffer)
-            if index == 0 and first_op_events is not None:
-                first_ev = torch.cuda.Event()
-                first_ev.record(stream)
-                first_op_events.append(first_ev)
+            is_first_gate = (
+                first_op_events is not None and not recorded_first_gate and buffer.nbytes > FIRST_GATE_MIN_BYTES
+            )
+            if wire_events is not None or is_first_gate:
+                buffer_done = torch.cuda.Event()
+                buffer_done.record(stream)
+                if wire_events is not None:
+                    wire_events.append(buffer_done)
+                if is_first_gate and first_op_events is not None:
+                    first_op_events.append(buffer_done)
+                    recorded_first_gate = True
     done_events: list[torch.cuda.Event] = []
     for stream_idx in range(active_count):
         done = torch.cuda.Event()

@@ -12,9 +12,9 @@ import torch
 from halo.weight_sync.clients import base as client_base
 from halo.weight_sync.clients.vllm import VLLMWeightSyncClient
 from halo.weight_sync.staging import StagedChunk
-from halo.weight_sync.transport import bounded_waits, packed_broadcast, pynccl
+from halo.weight_sync.transport import bounded_waits, pynccl
 from halo.weight_sync.transport.nccl_library import ncclComm_t, ncclUniqueId
-from halo.weight_sync.transport.packed_broadcast import PACKED_NUM_BUFFERS, broadcast_packed
+from halo.weight_sync.transport.packed_broadcast import PACKED_NUM_BUFFERS
 from halo.weight_sync.transport.pynccl import PyNcclCommunicator
 from tests.common.repo import probe_findings
 from tests.common.weight_sync import offline_client
@@ -22,6 +22,23 @@ from tests.common.weight_sync import offline_client
 _DRAIN_MARKER = "DRAIN_DEADLINE:"
 _FORMATION_MARKER = "FORMATION_DEADLINE:"
 _COMM_HANDLE = 0x5EED
+
+
+def test_broadcast_wait_aborts_on_peer_error_before_cuda_completes():
+    aborts = []
+    failure = ValueError("the receiver refused the chunk")
+
+    with pytest.raises(ValueError) as raised:
+        bounded_waits.bounded_event_sync(
+            _PendingEvent(),
+            timeout_s=0.0,
+            what="packed weight broadcast",
+            abort=lambda: aborts.append(True),
+            peer_error=lambda: failure,
+        )
+
+    assert raised.value is failure
+    assert aborts == [True]
 
 
 class _Event:

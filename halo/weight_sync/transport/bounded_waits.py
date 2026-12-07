@@ -17,7 +17,7 @@ CHUNK_SYNC_TIMEOUT_S = env_positive_float("HALO_NCCL_SYNC_TIMEOUT_SECONDS", 600.
 def _aborting_on_failure(abort: Callable[[], None]) -> Iterator[None]:
     try:
         yield
-    except RuntimeError:
+    except Exception:
         abort()
         raise
 
@@ -35,22 +35,31 @@ def _raise_sync_timeout(what: str, timeout_s: float) -> None:
     )
 
 
-def bounded_event_sync(event: torch.cuda.Event, timeout_s: float, what: str, *, abort: Callable[[], None]) -> None:
-    """Wait for a recorded ``event``; when ``timeout_s`` passes or the wait fails, ``abort`` the transport (a
-    kernel spinning on a dead peer hangs every later device sync) and raise."""
+def bounded_event_sync(
+    event: torch.cuda.Event,
+    timeout_s: float,
+    what: str,
+    *,
+    abort: Callable[[], None],
+    peer_error: Callable[[], Exception | None] | None = None,
+) -> None:
+    """Wait for a recorded event. Abort and raise on timeout, a CUDA error or a peer failure."""
     started = time.monotonic()
     deadline = started + timeout_s
     with _aborting_on_failure(abort):
-        for _ in range(400):
+        spins = 400
+        while True:
+            if peer_error is not None and (error := peer_error()) is not None:
+                raise error
             if event.query():
                 return
-            if time.monotonic() > deadline:
-                _raise_sync_timeout(what, timeout_s)
-        while not event.query():
             now = time.monotonic()
             if now > deadline:
                 _raise_sync_timeout(what, timeout_s)
-            time.sleep(0.00005 if now - started < 0.005 else 0.0005)
+            if spins:
+                spins -= 1
+            else:
+                time.sleep(0.00005 if now - started < 0.005 else 0.0005)
 
 
 def bounded_stream_sync(stream: torch.cuda.Stream, timeout_s: float, what: str, *, abort: Callable[[], None]) -> None:

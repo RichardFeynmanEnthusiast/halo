@@ -92,10 +92,9 @@ The push is **streamed**: an update is a sequence of declared chunks inside one 
 `/start_weight_update` … N × `/update_weights` … `/finish_weight_update` on vLLM (the last closes the
 layerwise-reload phase); N × `/update_weights_from_distributed` inside a `/begin_weight_update` …
 `/end_weight_update` session between `/pause_generation` and `/continue_generation` on SGLang. The
-forwarding rank stages one chunk on its sync GPU, not the model (~800 GB at 400B): packed, double-
-buffered buffers on vLLM, typed chunks on SGLang, each the size of its chunk. A chunk is cut before
-`HALO_WEIGHT_SYNC_CHUNK_MB` is exceeded, and a larger tensor rides alone. Unset, the budget is 1 GiB, and 4 GiB on a sync
-GPU of 120 GiB or more (H200, B200, B300), since each vLLM chunk costs one HTTP and engine RPC round trip. A chunk staged in
+forwarding rank stages chunks on its sync GPU. vLLM uses a ring with four slots on GPUs with at least
+120 GiB and two slots on smaller GPUs. SGLang stages typed tensors in an arena. The chunk budget is set
+by `HALO_WEIGHT_SYNC_CHUNK_MB`, and an oversized tensor rides alone. A chunk staged in
 pinned host memory instead crosses PCIe twice before the NIC sees it: 19–24 GB/s against 53–80 GB/s
 staged on the device (8× B300 nodes over EFA; the vLLM rate measured on vLLM 0.26.0, the SGLang rate
 measured on SGLang 0.5.17).
@@ -105,16 +104,18 @@ The sync's expert gather delivers each layer to the forwarding rank alone, over 
 assembles a layer. A ring reduce moves about as many bytes per link as an all-gather; the gain is the absent assembly
 on peers, the skipped repeat in other EP groups and the overlap with the send. Under deferred DP the EP groups that do
 not hold the forwarding rank join no expert collective, and expert-TP shards still gather across their group. Layer
-k+1's gather is issued on a side stream before layer k is forwarded (`HALO_WEIGHT_SYNC_GATHER_AHEAD`, 1 by default, 0
-for strictly in turn), in the same collective order on every rank. Each layer ahead keeps one more assembled layer on
-the forwarding GPU. Gathered checkpoint saves keep the all-rank gather.
+k+1's gather is issued on a side stream before layer k is forwarded (`HALO_WEIGHT_SYNC_GATHER_AHEAD`), in the same
+collective order on every rank. Each layer ahead keeps one more assembled layer on the forwarding GPU. For pipelined
+vLLM sends, the next declaration can start once the preceding chunk's first broadcast over 32 MiB completes. The trainer
+retires the older of the two outstanding chunks before declaring another, so gathers can continue after a flush.
+On large sync GPUs, an expert slot can be reused after every sender has read its own buffers. Gathered checkpoint
+saves keep the all-rank gather.
 
 The forwarding rank's peak during a sync is the assembled EP layer being sent (about 13 GB at 397B, and
 another 13 GB for the layer issued ahead), any snapshot copies of live parameters, and the engine path's staged buffer.
 Freshly gathered or folded tensors own their storage and skip the snapshot copy. SGLang stages into one arena grown to
-the largest chunk. vLLM packs a multi-tensor chunk into one of two reusable slabs, each the size of a chunk, cut into the
-transport's 1 GiB packed buffers. The engine receives those one at a time, so its memory does not grow with the chunk. A
-single-tensor chunk of at least 64 MiB broadcasts straight from its snapshot. Lower `HALO_WEIGHT_SYNC_CHUNK_MB` to bound
+the largest chunk. vLLM packs sub-256 MiB groups into a ring of reusable slabs (three slabs on GPUs with at least 120 GiB, two otherwise), cut into the
+transport's 256 MiB packed buffers, while single-tensor wire groups of at least 64 MiB broadcast straight from their snapshot. The engine receives packed buffers through its fixed ring, so its memory does not grow with the chunk. Lower `HALO_WEIGHT_SYNC_CHUNK_MB` to bound
 the slab footprint. Staging runs once per chunk and every server's client broadcasts from that read-only buffer in both
 `per_server` and `single_group` (`halo/weight_sync/staging.py`), so staging memory does not grow with server count. A
 family whose hub split is a reverse converter (Step-3.7) also holds the split copies beside the layer.

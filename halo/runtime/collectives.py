@@ -3,7 +3,7 @@
 import functools
 import itertools
 import pickle
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from typing import Any, TypeVar
 
 import torch
@@ -284,11 +284,10 @@ def p2p_gather_cat_dict_to_rank(
                     result[attr] = pre_allocated[attr]
                     continue
                 full_shape = (tensor.shape[0] * world_size, *tensor.shape[1:])
-                dst_buf = (
-                    alloc_dst(attr, full_shape, tensor.dtype, tensor.device)
-                    if alloc_dst is not None
-                    else torch.empty(full_shape, dtype=tensor.dtype, device=tensor.device)
-                )
+                if alloc_dst is not None:
+                    dst_buf = alloc_dst(attr, full_shape, tensor.dtype, tensor.device)
+                else:
+                    dst_buf = torch.empty(full_shape, dtype=tensor.dtype, device=tensor.device)
                 local_e = tensor.shape[0]
                 dst_buf[dst_group_rank * local_e : (dst_group_rank + 1) * local_e].copy_(tensor)
                 result[attr] = dst_buf
@@ -326,6 +325,53 @@ def p2p_gather_cat_dict_to_rank(
     if oom is not None:
         raise oom
     return {}
+
+
+def gather_dim0_shards_to_rank(
+    shards: Sequence[torch.Tensor],
+    targets: Sequence[torch.Tensor] | None,
+    group: dist.ProcessGroup | None,
+    world_size: int,
+    *,
+    dst: int,
+    receive: bool = True,
+) -> None:
+    """COLLECTIVE over ``group``: send each non-``dst`` rank's contiguous dim-0 shard in ``shards`` directly into the
+    peer slice of ``targets`` on ``dst`` in one ``dist.batch_isend_irecv`` (the caller fills ``dst``'s own slice)."""
+    if world_size <= 1 or not shards:
+        return
+    group_ranks = _group_ranks(group, world_size)
+    dst_group_rank = group_ranks.index(dst)
+    if dist.get_rank() != dst:
+        contigs = [shard.contiguous() for shard in shards]
+        ops = [dist.P2POp(dist.isend, _wire_view(contig), dst, group=group) for contig in contigs]
+        for req in dist.batch_isend_irecv(ops):
+            req.wait()
+        return
+
+    if receive and targets is not None:
+        ops = []
+        for shard, target in zip(shards, targets, strict=True):
+            local_rows = shard.shape[0]
+            for peer_rank, peer_global_rank in enumerate(group_ranks):
+                if peer_rank != dst_group_rank:
+                    peer_slice = target[peer_rank * local_rows : (peer_rank + 1) * local_rows]
+                    ops.append(dist.P2POp(dist.irecv, _wire_view(peer_slice), peer_global_rank, group=group))
+        for req in dist.batch_isend_irecv(ops):
+            req.wait()
+        return
+
+    drain_bufs: list[torch.Tensor] = []
+    ops = []
+    for shard in shards:
+        for peer_rank, peer_global_rank in enumerate(group_ranks):
+            if peer_rank != dst_group_rank:
+                buf = torch.empty(shard.shape, dtype=shard.dtype, device=shard.device)
+                drain_bufs.append(buf)
+                ops.append(dist.P2POp(dist.irecv, _wire_view(buf), peer_global_rank, group=group))
+    for req in dist.batch_isend_irecv(ops):
+        req.wait()
+    drain_bufs.clear()
 
 
 def p2p_gather_flat_shards_to_rank(
@@ -372,25 +418,16 @@ def p2p_gather_flat_shards_to_rank(
                 torch.cuda.empty_cache()
 
     if receive and oom is None:
-        ops = [
-            dist.P2POp(dist.irecv, view, group_ranks[peer_rank], group=group)
-            for peer_rank, view in received.items()
-        ]
+        ops = []
+        for peer_rank, view in received.items():
+            ops.append(dist.P2POp(dist.irecv, view, group_ranks[peer_rank], group=group))
         for req in dist.batch_isend_irecv(ops):
             req.wait()
         return received
 
-    drain = [
-        torch.empty(nbytes, dtype=torch.uint8, device=device)
-        for peer_rank in range(world_size)
-        if peer_rank != dst_group_rank
-    ]
-    ops = [
-        dist.P2POp(dist.irecv, buf, peer_global_rank, group=group)
-        for buf, peer_global_rank in zip(
-            drain, (r for idx, r in enumerate(group_ranks) if idx != dst_group_rank), strict=True
-        )
-    ]
+    peer_ranks = [r for idx, r in enumerate(group_ranks) if idx != dst_group_rank]
+    drain = [torch.empty(nbytes, dtype=torch.uint8, device=device) for _ in peer_ranks]
+    ops = [dist.P2POp(dist.irecv, buf, r, group=group) for buf, r in zip(drain, peer_ranks, strict=True)]
     for req in dist.batch_isend_irecv(ops):
         req.wait()
     drain.clear()

@@ -10,7 +10,6 @@ from unittest import mock
 import torch
 
 import halo.weight_sync.clients.sglang as sglang_module
-import halo.weight_sync.transport.packed_broadcast as packed_broadcast
 from halo.weight_sync.clients.sglang import SGLangWeightSyncClient
 from halo.weight_sync.group import WeightSyncGroup
 from halo.weight_sync.staging import ArenaChunkStager, PackedChunkStager

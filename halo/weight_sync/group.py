@@ -104,7 +104,8 @@ class WeightSyncGroup(UpdateStream):
         """Form one group over every server, the trainer's half on ``device``; any failure leaves nothing held."""
         sync_device = resolve_sync_device(device)
         self._resolve_layout(require=True)
-        self.leader.sync_device = sync_device
+        for member in self._members:
+            member.sync_device = sync_device
         self._form()
         atexit.register(self.close_communicator, at_exit=True)
         logger.info(
@@ -132,6 +133,7 @@ class WeightSyncGroup(UpdateStream):
         halves = self._destroy_remote_halves()
         self._run_on_members(lambda member: member.close_communicator(at_exit=at_exit))
         self._join_all(halves)
+        self._run_close_callbacks()
         atexit.unregister(self.close_communicator)
 
     def resume_engine(self) -> None:

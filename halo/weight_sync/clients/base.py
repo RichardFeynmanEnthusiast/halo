@@ -23,13 +23,19 @@ from halo.env import env_positive_float
 from halo.weight_sync.chunking import (
     WEIGHT_SYNC_CHUNK_BYTES,
     chunk_budget,
+    is_large_sync_device,
     resolve_sync_device,
     snapshot_to_sync_device,
 )
-from halo.weight_sync.clients.server_calls import AsyncCall, announced_wait, wait_announced, wait_for_calls
+from halo.weight_sync.clients.server_calls import (
+    AsyncCall,
+    PooledAsyncCall,
+    announced_wait,
+    wait_announced,
+    wait_for_calls,
+)
 from halo.weight_sync.staging import ChunkStager, StagedChunk
 from halo.weight_sync.transport.bounded_waits import CHUNK_SYNC_TIMEOUT_S, bounded_event_sync
-from halo.weight_sync.transport.packed_broadcast import PACKED_BUFFER_BYTES
 from halo.weight_sync.transport.rendezvous import RendezvousListener, open_group_rendezvous
 from halo.weight_sync.update_stream import UpdateStream
 
@@ -348,8 +354,13 @@ class WeightSyncClientBase(UpdateStream, ABC):
         """Start the engine's receive of ``chunk``, on a background thread; ``final`` marks the last."""
 
     @abstractmethod
-    def send_staged(self, staged: StagedChunk) -> None:
-        """Queue a staged chunk on the group's transport, as rank 0; it only reads ``staged``."""
+    def send_staged(
+        self,
+        staged: StagedChunk,
+        *,
+        prev_done_events: Sequence[torch.cuda.Event] = (),
+    ) -> None:
+        """Queue a staged chunk on the group's transport, as rank 0, ordered after ``prev_done_events``."""
 
     @abstractmethod
     def _fail_chunk(self, error: Exception, declared: AsyncCall) -> NoReturn:
@@ -357,9 +368,10 @@ class WeightSyncClientBase(UpdateStream, ABC):
         left in a state a later close can release."""
 
     def release_send_buffers(self) -> None:
-        """Release the staging the transport holds between syncs, which would pin the sync GPU."""
+        """Settle pending broadcasts and retire the sync's staging references, keeping slabs on >= 120 GiB GPUs."""
         self._settle_pending_broadcasts()
-        self.release_chunk_staging()
+        if self._owns_stager:
+            self._stager.end_sync(keep_buffers=is_large_sync_device(self.sync_device))
 
     @property
     def chunk_stager(self) -> ChunkStager:
@@ -680,12 +692,13 @@ class WeightSyncClientBase(UpdateStream, ABC):
     def update_named_param(self, name: str, weights: torch.Tensor, *, owned: bool = False):
         """Buffer a snapshot of one gathered param, sending the pending chunk first when it would overflow; ``owned``
         marks a tensor made for this push, which needs no copy."""
+        chunks_flushed = self._chunks_sent if self.PIPELINES_CHUNK_DECLARE else None
         snapshot = snapshot_to_sync_device(
             name,
             weights,
             device=self.sync_device,
             buffered_bytes=self._buffered_bytes,
-            budget=chunk_budget(self.sync_device, WEIGHT_SYNC_CHUNK_BYTES, chunks_flushed=self._chunks_sent),
+            budget=chunk_budget(self.sync_device, WEIGHT_SYNC_CHUNK_BYTES, chunks_flushed=chunks_flushed),
             flush=self.flush_chunk,
             owned=owned,
         )
@@ -697,8 +710,13 @@ class WeightSyncClientBase(UpdateStream, ABC):
         self.drain_param_buffer()
         self._join_pending_open(aborting=True)
         self._pending_broadcast_events.clear()
+        self._prev_chunk_done_events = ()
         self._pending_first_op = None
-        self._pending_first_op_bytes = 0
+        if self._retiring_chunk is not None:
+            _, retiring = self._retiring_chunk
+            self._retiring_chunk = None
+            self.abort_transport()
+            wait_announced(retiring, self.base_url, "its earlier weight update", CLEANUP_TIMEOUT_S)
         if self._pending_declare is not None:
             pending, self._pending_declare = self._pending_declare, None
             wait_announced(pending, self.base_url, "its in-flight weight update", CLEANUP_TIMEOUT_S)
@@ -725,6 +743,7 @@ class WeightSyncClientBase(UpdateStream, ABC):
             self._release_transport(at_exit=at_exit)
             self._transport = None
         self._reset_buffer_state()
+        self._run_close_callbacks()
         # Left registered, the hook pins every retired client and its resume POST until interpreter exit.
         atexit.unregister(self.close_communicator)
 
@@ -737,6 +756,7 @@ class WeightSyncClientBase(UpdateStream, ABC):
             self._release_transport(at_exit=False, peer_gone=True)
             self._transport = None
         self._reset_buffer_state()
+        self._run_close_callbacks()
         atexit.unregister(self.close_communicator)
 
     def close_http_session(self) -> None:
@@ -757,14 +777,34 @@ class WeightSyncClientBase(UpdateStream, ABC):
         super()._reset_buffer_state()
         self._pending_declare: AsyncCall | None = None
         self._pending_broadcast_events: list[torch.cuda.Event] = []
+        self._prev_chunk_done_events: tuple[torch.cuda.Event, ...] = ()
         self._pending_first_op: torch.cuda.Event | None = None
-        self._pending_first_op_bytes = 0
+        self._retiring_chunk: tuple[Sequence[torch.cuda.Event], AsyncCall] | None = None
 
     def _start_engine_update(self) -> None:
-        # Before the pause and the session, which unload a restarted engine's model: its first chunk would find no group.
-        self.verify_engine_identity()
         self.verify_transport()
-        self.open_engine_update()
+        if self._group_instance is None:
+            self.verify_engine_identity()
+            self.open_engine_update()
+            return
+        # Run /server_info and /pause concurrently before /start_weight_update unloads layerwise weights.
+        identity_call = PooledAsyncCall(self.verify_engine_identity, name="verify_engine_identity")
+        quiesce_call = PooledAsyncCall(self._quiesce, name="quiesce_engine")
+        try:
+            wait_for_calls([identity_call, quiesce_call], timeout=POST_TIMEOUT_S)
+        except BaseException:
+            identity_call.join(CLEANUP_TIMEOUT_S)
+            quiesce_call.join(CLEANUP_TIMEOUT_S)
+            if self._paused:
+                self._lift_pause(CLEANUP_TIMEOUT_S, context="after server restart detected")
+            if identity_call.error is not None:
+                raise identity_call.error from None
+            raise
+        try:
+            self.open_update_session()
+        except Exception:
+            self.cancel_engine_update("after a failed pause")
+            raise
 
     def open_engine_update(self) -> None:
         """Quiesce the engine and open its update, unwinding both if either fails: nothing is sent yet."""
@@ -879,113 +919,135 @@ class WeightSyncClientBase(UpdateStream, ABC):
         except Exception as e:  # a paused server wedges later rollouts, but so does raising
             logger.warning(f"Failed to resume paused {self.BACKEND_NAME} server {context}: {e}")
 
-    def _settle_pending_broadcasts(self) -> None:
+    def _take_pending_broadcast_events(self) -> list[torch.cuda.Event]:
         events, self._pending_broadcast_events = self._pending_broadcast_events, []
         self._pending_first_op = None
-        self._pending_first_op_bytes = 0
-        for ev in events:
+        return events
+
+    def _settle_pending_broadcasts(
+        self,
+        events: Sequence[torch.cuda.Event] | None = None,
+        declared: AsyncCall | None = None,
+    ) -> None:
+        for ev in self._take_pending_broadcast_events() if events is None else events:
             bounded_event_sync(
                 ev,
                 timeout_s=CHUNK_SYNC_TIMEOUT_S,
                 what="packed weight broadcast",
                 abort=self.abort_transport,
+                peer_error=(lambda: declared.error) if declared is not None else None,
             )
 
-    def _can_early_declare_next_chunk(self) -> bool:
-        return (
-            self._pending_first_op is not None
-            and self._pending_first_op_bytes > PACKED_BUFFER_BYTES
-            and self._pending_declare is not None
-        )
+    def _consume_prev_chunk_done_events(self) -> tuple[torch.cuda.Event, ...]:
+        events, self._prev_chunk_done_events = self._prev_chunk_done_events, ()
+        return events
+
+    def _queue_staged_send(
+        self,
+        staged: StagedChunk,
+        *,
+        prev_done_events: Sequence[torch.cuda.Event] = (),
+    ) -> None:
+        self._prev_chunk_done_events = tuple(prev_done_events)
+        try:
+            self.send_staged(staged)
+        finally:
+            self._prev_chunk_done_events = ()
 
     def _wait_for_first_op_or_declare_error(self, first_op: torch.cuda.Event, pending: AsyncCall) -> None:
-        started = time.monotonic()
-        deadline = started + CHUNK_SYNC_TIMEOUT_S
-        try:
-            for _ in range(400):
-                if first_op.query() or not pending.is_alive():
-                    return
-                if time.monotonic() > deadline:
-                    raise RuntimeError(
-                        f"NCCL weight-sync packed weight broadcast did not complete within {CHUNK_SYNC_TIMEOUT_S:.0f}s"
-                    )
-            while not first_op.query():
-                if not pending.is_alive():
-                    return
-                now = time.monotonic()
-                if now > deadline:
-                    raise RuntimeError(
-                        f"NCCL weight-sync packed weight broadcast did not complete within {CHUNK_SYNC_TIMEOUT_S:.0f}s"
-                    )
-                time.sleep(0.00005 if now - started < 0.005 else 0.0005)
-        except RuntimeError:
-            self.abort_transport()
-            raise
+        bounded_event_sync(
+            first_op,
+            timeout_s=CHUNK_SYNC_TIMEOUT_S,
+            what="first packed weight broadcast",
+            abort=self.abort_transport,
+            peer_error=lambda: pending.error,
+        )
 
-    def _broadcast_with_early_declare(self, chunk: list[tuple[str, torch.Tensor]], final: bool) -> None:
-        first_op = self._pending_first_op
-        self._pending_first_op = None
-        self._pending_first_op_bytes = 0
-        pending = self._pending_declare
-        if first_op is not None and pending is not None:
-            self._wait_for_first_op_or_declare_error(first_op, pending)
-        if pending is not None and not pending.is_alive() and pending.error is not None:
-            self._settle_pending_broadcasts()
-            self._settle_pending_declare()
-        declared = self.declare_chunk(chunk, final)
+    def _wait_events_and_declare(self, events: Sequence[torch.cuda.Event], declared: AsyncCall) -> None:
+        self._settle_pending_broadcasts(events, declared)
+        declared.wait(timeout=CHUNK_SYNC_TIMEOUT_S)
+
+    def _retire_chunk_state(self, events: Sequence[torch.cuda.Event], declared: AsyncCall) -> None:
         try:
-            self._settle_pending_broadcasts()
-            self._settle_pending_declare()
-        except BaseException:
-            self._pending_declare = self._pending_declare or declared
-            raise
-        try:
-            self.send_chunk(chunk)
-            if self._uses_pipelined_declare(chunk, final):
-                self._pending_declare = declared
-            else:
-                declared.wait(timeout=CHUNK_SYNC_TIMEOUT_S)
-                self._settle_pending_broadcasts()
+            self._wait_events_and_declare(events, declared)
         except Exception as e:
+            self.abort_transport()
+            self._mark_unusable()
             self._fail_chunk(e, declared)
 
+    def _settle_retiring_chunk(self) -> None:
+        if self._retiring_chunk is not None:
+            (events, declared), self._retiring_chunk = self._retiring_chunk, None
+            self._retire_chunk_state(events, declared)
+
+    def _broadcast_pipelined_next_chunk(self, chunk: list[tuple[str, torch.Tensor]], final: bool) -> None:
+        try:
+            staged = self._stager.stage(chunk, snapshot_event=self._chunk_snapshot_event)
+        except BaseException:
+            self._settle_pending_declare()
+            raise
+
+        self._settle_retiring_chunk()
+        prev_decl = self._pending_declare
+        prev_first_gate = self._pending_first_op
+        prev_done = self._take_pending_broadcast_events()
+        self._pending_declare = None
+        assert prev_decl is not None
+
+        if prev_first_gate is not None:
+            try:
+                self._wait_for_first_op_or_declare_error(prev_first_gate, prev_decl)
+            except Exception as e:
+                self._mark_unusable()
+                self._fail_chunk(e, prev_decl)
+        else:
+            self._retire_chunk_state(prev_done, prev_decl)
+            prev_done = []
+            prev_decl = None
+
+        # Keep the earlier call reachable if declaring its successor fails before it returns a handle.
+        if prev_decl is not None:
+            self._retiring_chunk = (prev_done, prev_decl)
+        declared = self.declare_chunk(chunk, final)
+        self._pending_declare = declared
+        try:
+            self._queue_staged_send(staged, prev_done_events=prev_done)
+        except Exception as e:
+            self.abort_transport()
+            self._fail_chunk(e, declared)
+
+        # Leave the producer free to issue more gathers while the two declared chunks are on the wire.
+        if not self._uses_pipelined_declare(chunk, final):
+            self._settle_pending_declare()
+
     def _broadcast_chunk(self, chunk: list[tuple[str, torch.Tensor]], final: bool) -> None:
-        """Declare and broadcast one chunk, returning once the engine has it; ``final`` marks the last."""
+        """Declare and broadcast one chunk; CUDA multi-chunk updates pipeline declarations and stream-chain sends."""
         self.prepare_chunk_send(chunk)
         if self._pending_declare is not None:
-            try:
-                self._stager.stage(chunk, snapshot_event=self._chunk_snapshot_event)
-            except BaseException:
-                self._settle_pending_declare()
-                raise
-            if self._can_early_declare_next_chunk():
-                self._broadcast_with_early_declare(chunk, final)
-                return
-            self._settle_pending_broadcasts()
-            self._settle_pending_declare()
+            self._broadcast_pipelined_next_chunk(chunk, final)
+            return
         declared = self.declare_chunk(chunk, final)
         try:
-            self.send_chunk(chunk)
+            staged = self._stager.stage(chunk, snapshot_event=self._chunk_snapshot_event)
+            self._queue_staged_send(staged)
             if self._uses_pipelined_declare(chunk, final):
                 self._pending_declare = declared
             else:
-                declared.wait(timeout=CHUNK_SYNC_TIMEOUT_S)
-                self._settle_pending_broadcasts()
+                self._wait_events_and_declare(self._take_pending_broadcast_events(), declared)
         except Exception as e:
             self._fail_chunk(e, declared)
 
     def _uses_pipelined_declare(self, chunk: list[tuple[str, torch.Tensor]], final: bool) -> bool:
-        return self.PIPELINES_CHUNK_DECLARE and not final and self._chunks_sent > 0 and chunk[0][1].is_cuda
+        return self.PIPELINES_CHUNK_DECLARE and chunk[0][1].is_cuda and not (final and self._chunks_sent == 0)
 
     def _settle_pending_declare(self) -> None:
+        self._settle_retiring_chunk()
         if self._pending_declare is None:
+            self._settle_pending_broadcasts()
             return
         pending, self._pending_declare = self._pending_declare, None
-        try:
-            pending.wait(timeout=CHUNK_SYNC_TIMEOUT_S)
-        except Exception as e:
-            self._mark_unusable()
-            self._fail_chunk(e, pending)
+        events = self._take_pending_broadcast_events()
+        self._retire_chunk_state(events, pending)
 
     def _raise_if_server_failed(self, error: Exception, server_call: AsyncCall, hint: str = "") -> None:
         """Raise ``error`` naming the server's own failure, which sits on an unjoined thread, when it recorded one."""
