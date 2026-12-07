@@ -267,8 +267,10 @@ serialized.
 
 Chat bakes drop rejected rows during tokenization and write each tokenize, label and pack step to a scratch
 directory under `HF_DATASETS_CACHE`. VLM bakes write their tokenize and filter steps there, and remove the
-directory when the bake ends. Raw-text bakes filter, tokenize and pack in memory without intermediate map
-caches, staging one temporary Arrow IPC table in `/dev/shm` when space allows or in the scratch directory.
+directory when the bake ends. Raw-text bakes skip intermediate map caches (`halo/data/preprocessed/packed_text_bake.py`).
+A single local Parquet file with Snappy or uncompressed non-null UTF-8 pages decodes across forked workers into
+Arrow IPC stream files or a shared arena. Other inputs stage one Arrow IPC table in `/dev/shm` or scratch.
+
 Peak disk under `HF_DATASETS_CACHE` is any intermediate scratch copies, plus the baked dataset for an S3 or
 Hub output. The directory is named after `--output`, so a rerun to the same output first removes the copies a
 killed bake left there. Completion-only labels are stored at the integer width of `input_ids` (`int32` for

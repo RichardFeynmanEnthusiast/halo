@@ -400,8 +400,9 @@ def test_direct_single_shard_parquet_bake_and_empty_row_fallback(tmp_path, monke
     ds_clean = load_input_dataset(PrepareDatasetArguments(input=str(clean_pq), output=str(out_clean)), cfg_clean)
     lt_clean = load_preparation_tokenizer(cfg_clean)
     with scratch_dataset_maps(str(tmp_path / "scratch-clean")):
-        preprocess_dataset(ds_clean, lt_clean, cfg_clean, output_dir=str(out_clean))
+        res_clean = preprocess_dataset(ds_clean, lt_clean, cfg_clean, output_dir=str(out_clean))
 
+    assert not res_clean["train"].is_materialized
     assert not ds_clean["train"].is_materialized
     assert isinstance(lt_clean, LocalTokenizer) and lt_clean._local_tokenizer is None
     assert not (out_clean / "train" / "shard_index.json").exists()
@@ -415,8 +416,12 @@ def test_direct_single_shard_parquet_bake_and_empty_row_fallback(tmp_path, monke
     loaded_clean = load_from_disk(str(out_clean))["train"]
     assert meta_clean.tokenizer_vocab_size == len(tokenizer)
     assert meta_clean.total_train_examples == len(loaded_clean)
+    assert len(res_clean["train"]) == len(loaded_clean)
+    assert not res_clean["train"].is_materialized
     assert set(loaded_clean.column_names) == {"input_ids", "seq_lengths"}
     got_clean = [{k: row[k] for k in loaded_clean.column_names} for row in loaded_clean]
+    assert [{k: row[k] for k in res_clean["train"].column_names} for row in res_clean["train"]] == got_clean
+    assert res_clean["train"].is_materialized
     assert got_clean == _reference_packed(non_empty_docs, tokenizer, strategy="bfd", append_eos=True)
 
     # 2. Parquet corpus with empty strings across the 1,000-row boundary: aborts raw windowing and falls back cleanly.

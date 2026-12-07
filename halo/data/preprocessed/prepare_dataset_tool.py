@@ -322,7 +322,6 @@ def bake(
             tokenizer_or_processor=tokenizer_or_processor,
             config=config,
             output_dir=output_dir,
-            return_datasets=False,
         )
         metadata = result["metadata"]
 

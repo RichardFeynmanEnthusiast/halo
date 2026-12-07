@@ -24,6 +24,64 @@ from halo.model_loading.tokenizer_setup import resolve_tokenizer
 
 logger = logging.getLogger(__name__)
 
+_SAVED_SPLIT_ATTRIBUTES = frozenset(
+    {"__class__", "__del__", "__getitem__", "__iter__", "__len__", "column_names", "is_materialized", "materialize"}
+)
+
+
+class SavedPackedSplit(Dataset):
+    """Expose a saved packed split's length and columns without reopening its Arrow files unless read."""
+
+    def __init__(self, output_dir: str, split_name: str, num_rows: int) -> None:
+        object.__setattr__(self, "_halo_output_dir", output_dir)
+        object.__setattr__(self, "_halo_split_name", split_name)
+        object.__setattr__(self, "_halo_rows", num_rows)
+        object.__setattr__(self, "_halo_dataset", None)
+
+    @property
+    def column_names(self) -> list[str]:
+        return self._halo_dataset.column_names if self.is_materialized else ["input_ids", "seq_lengths"]
+
+    @property
+    def is_materialized(self) -> bool:
+        return self._halo_dataset is not None
+
+    def materialize(self) -> Dataset:
+        if not self.is_materialized:
+            object.__setattr__(self, "_halo_dataset", load_from_disk(self._halo_output_dir)[self._halo_split_name])
+        return self._halo_dataset
+
+    def __len__(self) -> int:
+        return len(self._halo_dataset) if self.is_materialized else self._halo_rows
+
+    def __getitem__(self, key):
+        return self.materialize()[key]
+
+    def __iter__(self):
+        return iter(self.materialize())
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        if self.is_materialized:
+            return self._halo_dataset.__exit__(exc_type, exc_value, traceback)
+        return None
+
+    def __getattribute__(self, name: str):
+        if name.startswith("_halo_") or name in _SAVED_SPLIT_ATTRIBUTES:
+            return object.__getattribute__(self, name)
+        return getattr(self.materialize(), name)
+
+    def __setattr__(self, name: str, value) -> None:
+        setattr(self.materialize(), name, value)
+
+    def __delattr__(self, name: str) -> None:
+        delattr(self.materialize(), name)
+
+    def __del__(self) -> None:
+        pass
+
+    def __reduce_ex__(self, protocol: int):
+        return self.materialize().__reduce_ex__(protocol)
+
 
 def shard_dataset(
     dataset: Dataset,
@@ -197,8 +255,6 @@ def preprocess_dataset(
     tokenizer_or_processor: Any,
     config: PreprocessingConfig,
     output_dir: str | None = None,
-    *,
-    return_datasets: bool = True,
 ) -> dict[str, Any]:
     """Returns the baked ``train``/``test`` splits, ``metadata`` and, when sharded, ``shard_indices``."""
     _reject_unconsumed_image_columns(dataset, config)
@@ -248,8 +304,11 @@ def preprocess_dataset(
             )
             write_stamped_sidecar(os.path.join(output_dir, METADATA_FILE), metadata)
             logger.info(f"Saved metadata to {os.path.join(output_dir, METADATA_FILE)}")
-            baked_train = load_from_disk(output_dir)["train"] if return_datasets else None
-            return {"train": baked_train, "test": None, "metadata": metadata}
+            return {
+                "train": SavedPackedSplit(output_dir, "train", baked_rows),
+                "test": None,
+                "metadata": metadata,
+            }
 
     # Before any tokenization pass: the set reads the model config, and an unreadable one would surface only later.
     eos_token_ids = (
