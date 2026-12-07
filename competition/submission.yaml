@@ -31,10 +31,10 @@ track: "opt-nemotron"
 partner_tracks: ["modal"]
 
 # One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
-title: "Prewarmed standalone Arrow IPC text workers and LPT dispatch speed up raw-text packing 1.60x"
+title: "Memory-mapped Parquet page streaming, forked gigatoken workers, and parallel Arrow IPC output speed up raw-text packing 12.1875x"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
-description: "Single-process raw-text dataset preparation in halo/data/preprocessed/ and halo/data/pipeline/ previously ran three separate Hugging Face datasets multiprocessing passes (per-row Python tokenization with unused attention masks, rejected-row Arrow filtering, and BFD packing), rewriting intermediate Arrow caches on each pass. We memory-map single local Parquet inputs directly in prepare_dataset_tool.py, filter empty and null strings in Arrow in tokenization.py, pre-spawn lightweight posix_spawn workers in text_window_worker.py and coordinated_map.py that never import halo.__init__ or torch, batch-encode 1,000-row windows with Rust encode_batch_fast and single-thread Rayon, pack in memory with Best-Fit-Decreasing in Longest-Processing-Time-First window order, and reassemble output shards in original window order so every output row and seq_lengths entry stays bit-for-bit identical."
+description: "Single-process raw-text dataset preparation in halo/data/preprocessed/ and halo/data/pipeline/ previously loaded the full Parquet input via datasets.load_dataset, built AutoTokenizer up front, and ran three separate Hugging Face datasets multiprocessing passes (per-row Python tokenization with unused attention masks, rejected-row Arrow filtering, and Best-Fit-Decreasing packing), rewriting intermediate Arrow caches on each pass. We keep local single-file Parquet inputs footer-lazy in local_parquet.py and prepare_dataset_tool.py, parse local tokenizer headers lazily in local_tokenizer.py while skipping unnecessary CUDA probes on single-process CPU runs, index Snappy and uncompressed UTF-8 Parquet pages in parquet_pages.py in parallel with gigatoken encoder setup in packed_text_bake.py, stop idle tqdm monitor threads before os.fork, decode Parquet slices and batch-encode text across forked workers with gigatoken (verified against the model's Rust tokenizers backend) and segment-tree Best-Fit-Decreasing packing, and stream packed int32 input_ids and seq_lengths straight into parallel per-worker Arrow IPC stream files in original window order (or through a MAP_SHARED anonymous arena when sharded or in-memory), with pre-spawned posix_spawn Arrow IPC workers in text_window_worker.py and coordinated_map.py for general raw-text inputs. Every output row, token ID, and seq_lengths entry stays bit-for-bit identical to base_commit."
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
@@ -71,25 +71,25 @@ result:
   metric: rows per second over the whole pinned text sample, on 16 pinned CPUs
   unit: rows/s
   repeats: 3
-  baseline: 5920.7
-  value: 9495.8
+  baseline: 4806.8
+  value: 58582.3
   seed: null
   conditions: 'reference row nemotron-3.5-lightning-data-processing-cpu16 (scripts/benchmarks/reference/rows.yaml), CPU only,
     16 map workers on CPUs 0-15, a cold run of the whole sample per launch, one discarded warm-up launch per side, 3 interleaved
-    repeats per side, base db5cca3f2f529557a50dc9c76d116469dfbbdb32, gain 1.6038 (+60.38%): the geometric mean of the speedups
+    repeats per side, base db5cca3f2f529557a50dc9c76d116469dfbbdb32, gain 12.1875 (+1118.75%): the geometric mean of the speedups
     of the 1 points both sides fit, a point within noise counted as 1.0 (none). Not measured: none. Checks passed on every
     repeat: inputs, batch_digests, cold_launches, whole_launch. Seconds from launch to exit, the median base/head and the
-    head''s warm-up launch: whole sample 30.5/24.3, 24.9. Seconds the head''s median saves in the clock and from launch to
-    exit: whole sample 6.4/6.2. The head''s warm-up launch in the clock over its measured median: whole sample 1.00. CPU seconds
-    in the clock per pinned CPU and second, the median base/head: whole sample 0.70/0.77 by process tree, -/- by cgroup.'
+    head''s warm-up launch: whole sample 35.5/16.2, 15.8. Seconds the head''s median saves in the clock and from launch to
+    exit: whole sample 19.1/19.3. The head''s warm-up launch in the clock over its measured median: whole sample 0.98. CPU
+    seconds in the clock per pinned CPU and second, the median base/head: whole sample 0.73/0.28 by process tree, -/- by cgroup.'
   # Every point you measured, slowdowns included, and every point your category requires. A submission that
   # leaves one out isn't judged. For SFT step time the required points are sequence lengths 1k, 2k, 4k, 8k,
   # 16k and 32k, each at batch size 1 and at the largest batch that fits. Long-context work also needs 64k
   # and 128k.
   points:
   - label: whole sample
-    baseline: 5920.7
-    value: 9495.8
+    baseline: 4806.8
+    value: 58582.3
 
 # ------------------------------------------------------------------------------------------------------------
 # 4. Optimization tracks                                                                         (opt-* only)
@@ -130,7 +130,7 @@ finetune:
 # Every platform you list must also be in the "Platforms used" section of your writeup: what ran where, how
 # much, and why. A platform you don't disclose there can't count toward its partner's track.
 partner:
-  used: "Modal: ran Linux CPU containers (20 vCPU) for unit/convention testing and worker profiling, and ran the official compare.py reference benchmark on a 1x RTX 6000 PRO (20 vCPU) container using public.ecr.aws/whitecircle/halo:hopper-1.3.0."          # which partner platforms you used, and for what
+  used: "Modal: ran Linux CPU containers for unit and convention testing and worker profiling, and ran the official compare.py reference benchmark on a 1x RTX 6000 PRO container using public.ecr.aws/whitecircle/halo:hopper-1.3.0."          # which partner platforms you used, and for what
   url: ""           # where to look at what you built, for example a demo
   video: ""
 
@@ -170,7 +170,7 @@ artifacts:
 agents:
   - {name: "Antigravity", model: "Gemini"}          # coding agents used: - {name: "Claude Code", model: "..."}
 notes: ""           # free form: anything else the judges should know
-limitations: "The standalone Arrow IPC worker and fused in-memory packing path activates for single-process offline preparation (scratch_dataset_maps) in mode='text' with fast Rust tokenizers. Chat-templated SFT, VLM preparation, slow Python-only tokenizers, and multi-rank runtime dataset maps continue to use Halo's cached datasets map and coordinated_pack paths."     # free form: where it does not help, what it costs, what you did not test
+limitations: "The direct Parquet page-streaming, forked gigatoken, and parallel Arrow IPC output path activates for single-process offline preparation (scratch_dataset_maps) in mode='text' on local single-file Parquet inputs with Snappy or uncompressed non-null UTF-8 pages and compatible fast tokenizers; other raw-text inputs use the pre-spawned posix_spawn Arrow IPC worker path. Chat-templated SFT, VLM preparation, slow Python-only tokenizers, and multi-rank runtime dataset maps continue to use Halo's cached datasets map and coordinated_pack paths."     # free form: where it does not help, what it costs, what you did not test
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.

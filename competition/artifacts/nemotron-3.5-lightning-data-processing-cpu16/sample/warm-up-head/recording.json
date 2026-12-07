@@ -1,13 +1,13 @@
 {
  "mode": "data-processing",
- "total_s": 10.544,
- "cpu_seconds": 129.95,
+ "total_s": 1.669,
+ "cpu_seconds": 7.77,
  "cgroup_cpu_seconds": null,
  "cgroup_outside_run": null,
  "stage_seconds": {
-  "load": 1.84,
-  "packing the train split": 8.493,
-  "write": 0.211
+  "load": 0.938,
+  "packing the train split": 0.69,
+  "write": 0.04
  },
  "output_rows": 22345,
  "output_tokens": 91192683,
@@ -15,7 +15,7 @@
   "input_ids",
   "seq_lengths"
  ],
- "output_tokens_per_second": 8648801.287324639,
+ "output_tokens_per_second": 54649676.04791148,
  "content_sha256": "5e066c2e6325bb9d74d66313037e484b999a13a1860f718d45a9566c72d66486",
  "batch_digests": {
   "0": [
@@ -114,7 +114,7 @@
   "seq_lengths"
  ],
  "digest_block_rows": 256,
- "input_rows_per_second": 9484.066767830045,
+ "input_rows_per_second": 59916.117435590175,
  "input_rows": 100000,
  "sample": {
   "path": "/scratch/halo/ref/results/nemotron-3.5-lightning-data-processing-cpu16/sample/warm-up-head/input/HuggingFaceFW--fineweb-edu-87f09149ef47-100000.parquet",
@@ -162,7 +162,7 @@
  "tokenizer_backend": "hf",
  "max_length": 4096,
  "packing_strategy": "bfd",
- "halo_commit": "4471fecd57ccaabdd058a4e8cde976b3db388db1",
+ "halo_commit": "cc7678234e083b1c929f82b19d934c870c6fb726",
  "versions": {
   "python": "3.12.3",
   "transformers": "5.24.1",

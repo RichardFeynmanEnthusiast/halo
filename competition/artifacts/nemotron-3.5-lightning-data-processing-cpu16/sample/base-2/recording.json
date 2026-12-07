@@ -1,15 +1,15 @@
 {
  "mode": "data-processing",
- "total_s": 16.693,
- "cpu_seconds": 187.51,
+ "total_s": 20.786,
+ "cpu_seconds": 236.39,
  "cgroup_cpu_seconds": null,
  "cgroup_outside_run": null,
  "stage_seconds": {
-  "load": 1.779,
-  "map operation (tokenizing train)": 10.283,
-  "filter operation (filtering train)": 3.487,
-  "packing the train split": 0.844,
-  "write": 0.281
+  "load": 2.039,
+  "map operation (tokenizing train)": 11.683,
+  "filter operation (filtering train)": 3.515,
+  "packing the train split": 2.918,
+  "write": 0.618
  },
  "output_rows": 22345,
  "output_tokens": 91192683,
@@ -17,7 +17,7 @@
   "input_ids",
   "seq_lengths"
  ],
- "output_tokens_per_second": 5463015.750975485,
+ "output_tokens_per_second": 4387235.08304392,
  "content_sha256": "5e066c2e6325bb9d74d66313037e484b999a13a1860f718d45a9566c72d66486",
  "batch_digests": {
   "0": [
@@ -116,7 +116,7 @@
   "seq_lengths"
  ],
  "digest_block_rows": 256,
- "input_rows_per_second": 5990.53495477146,
+ "input_rows_per_second": 4810.930433945925,
  "input_rows": 100000,
  "sample": {
   "path": "/scratch/halo/ref/results/nemotron-3.5-lightning-data-processing-cpu16/sample/base-2/input/HuggingFaceFW--fineweb-edu-87f09149ef47-100000.parquet",

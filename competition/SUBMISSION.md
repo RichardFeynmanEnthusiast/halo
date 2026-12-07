@@ -17,16 +17,16 @@ update this file in the same commit as the manifest, and state no number here th
 
 <!-- Three to six sentences: what you changed, where in Halo, and why it is better. -->
 
-Single-process raw-text preparation in `halo/data/preprocessed/` and `halo/data/pipeline/` ran three Hugging Face `datasets` multiprocessing passes for tokenization, filtering, and Best-Fit-Decreasing packing. Each pass rewrote intermediate Arrow caches to disk and allocated unused attention masks. We memory-map single local Parquet inputs in `halo/data/preprocessed/prepare_dataset_tool.py` and filter empty and null strings in Arrow in `halo/data/preprocessed/tokenization.py`. Before filtering finishes, `halo/data/pipeline/coordinated_map.py` pre-spawns `posix_spawn` workers (`halo/data/pipeline/text_window_worker.py`) that import only `numpy`, `pyarrow`, and `tokenizers`, skipping `halo.__init__` and `torch`. Workers memory-map one shared Arrow IPC input table, batch-encode windows with Rust `encode_batch_fast` under single-thread Rayon, and pack in memory in Longest-Processing-Time-First byte order. The parent reassembles shards in original window order so every output row and `seq_lengths` entry matches the base commit bit for bit.
+Single-process raw-text preparation in `halo/data/preprocessed/` and `halo/data/pipeline/` read the whole Parquet input up front and rewrote intermediate Arrow caches across three `datasets` multiprocessing passes. We keep single-file local Parquet inputs footer-lazy in `halo/data/sources/local_parquet.py` and `halo/data/preprocessed/prepare_dataset_tool.py`. `halo/data/preprocessed/local_tokenizer.py` reads local tokenizer headers lazily, and single-process CPU runs skip CUDA probes. `halo/data/preprocessed/parquet_pages.py` indexes Snappy and uncompressed UTF-8 Parquet pages in parallel with `gigatoken` setup in `halo/data/preprocessed/packed_text_bake.py`, stopping any idle `tqdm` monitor thread before `os.fork`. Forked workers decode memory-mapped Parquet slices, batch-encode text with `gigatoken`, pack with Best-Fit-Decreasing, and write `int32` `input_ids` and `seq_lengths` into parallel Arrow IPC stream files or a `MAP_SHARED` arena. Other raw-text inputs use pre-spawned `posix_spawn` workers in `halo/data/pipeline/text_window_worker.py` and `halo/data/pipeline/coordinated_map.py`, keeping every output row bit-for-bit identical to `base_commit`.
 
 ## Result
 
 <!-- The headline number without and with your change, the unit, and the conditions that fix it: GPU type and
 count, model, sequence length, batch size, seed, repeats. Then one line per measured point, slowdowns included. -->
 
-Throughput rose from 5920.7 to 9495.8 rows/s (gain 1.6038, +60.38%) over `base_commit` `db5cca3f2f529557a50dc9c76d116469dfbbdb32`. We measured `nemotron-3.5-lightning-data-processing-cpu16` for `nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16` on `HuggingFaceFW/fineweb-edu` (`sample-10BT`) on 1 `RTX 6000 PRO` Modal container with 16 map workers on CPUs 0-15. The run used one warm-up launch and 3 interleaved cold repeats per side; median launch-to-exit dropped from 30.5 s to 24.3 s (saving 6.4 s clocked and 6.2 s total), passing `inputs`, `batch_digests`, `cold_launches`, and `whole_launch`.
+Throughput rose from 4806.8 to 58582.3 rows/s (gain 12.1875, +1118.75%) over `base_commit` `db5cca3f2f529557a50dc9c76d116469dfbbdb32`. We measured `nemotron-3.5-lightning-data-processing-cpu16` for `nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16` on `HuggingFaceFW/fineweb-edu` (`sample-10BT`) on 1 `RTX 6000 PRO` Modal container with 16 map workers on CPUs 0-15. Across one warm-up and 3 interleaved cold repeats per side, median launch-to-exit dropped from 35.5 s to 16.2 s (saving 19.1 s clocked and 19.3 s total, at 0.73 vs 0.28 CPU-s/CPU/s), passing `inputs`, `batch_digests`, `cold_launches`, and `whole_launch`.
 
-- `whole sample`: 5920.7 rows/s baseline, 9495.8 rows/s with this change.
+- `whole sample`: 4806.8 rows/s baseline, 58582.3 rows/s with this change.
 
 ## How to reproduce
 
@@ -48,7 +48,7 @@ Nothing.
 
 <!-- Where it does not help, what it costs, what you did not test. -->
 
-The standalone Arrow IPC worker and fused in-memory packing path activates for single-process offline preparation (`scratch_dataset_maps`) in `mode='text'` with fast Rust tokenizers. Chat-templated SFT, VLM preparation, slow Python-only tokenizers, and multi-rank runtime dataset maps continue to use Halo's cached `datasets` map and `coordinated_pack` paths.
+Direct Parquet page streaming, forked `gigatoken`, and parallel Arrow IPC output run during single-process offline preparation (`scratch_dataset_maps`) in `mode='text'` on single-file local Parquet inputs with Snappy or uncompressed non-null UTF-8 pages and compatible fast tokenizers. Other raw-text inputs use the pre-spawned `posix_spawn` Arrow IPC workers, while chat SFT, VLM preparation, slow Python tokenizers, and multi-rank runtime maps keep Halo's cached `datasets` map and `coordinated_pack` paths.
 
 ## Acknowledgment
 
