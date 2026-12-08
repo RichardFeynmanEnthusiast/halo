@@ -22,6 +22,7 @@ DELEGATING_SPECS = [spec for spec in LIGER_FAMILY_SPECS if spec.delegates_to_ups
 
 # Named here so deleting a spec fails rather than shrinking the sweep.
 EXPECTED_DELEGATING_TYPES = {
+    "qwen3",
     "qwen3_5",
     "qwen3_5_text",
     "qwen3_5_moe",

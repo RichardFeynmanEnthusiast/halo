@@ -146,6 +146,10 @@ class ModeSetupMixin:
                     excluded_params=self._fsdp_excluded_params(),
                     dp_replicate_size=config.dp_replicate_size,
                 )
+        elif not has_packed_quantized_params(self.model):
+            self.accelerator.clip_grad_norm_ = self._global_norm_clip(
+                "Single-device", lambda _params: None, defer_to_optimizer=True
+            )
         if mode and is_global_main_process():
             logger.info(f"✓ {mode} mode configured")
 

@@ -16,6 +16,7 @@ from torch import nn
 from trl import GRPOTrainer
 from trl.extras.profiling import profiling_decorator
 
+from halo.callbacks.gradient_checkpointing_plan import GradientCheckpointingPlanCallback
 from halo.data.collators.collator_rules import supports_one_document_varlen_set
 from halo.distributed.context_parallel.sequence_chunks import cp_shift_against_full_labels
 from halo.distributed.context_parallel.ulysses_model import find_ulysses_model
@@ -25,6 +26,14 @@ from halo.distributed.tensor_parallel.local_linears import runs_local_forward
 from halo.model_loading.tokenizer_setup import resolve_tokenizer
 from halo.models.attention.selection import effective_attn_implementation, is_flash_attn_implementation
 from halo.models.forward_capture import capturing_forward_outputs
+from halo.models.gradient_checkpointing_plan import (
+    CHECKPOINTING_OFF,
+    NON_TORCH_FLOOR_BYTES,
+    apply_checkpointing_policy,
+    plan_layers,
+    select_token_budget_checkpointing_policy,
+)
+from halo.models.introspection.loops import is_looped
 from halo.models.introspection.modality import config_declares_multimodality
 from halo.models.introspection.module_tree import embedding_module, find_module_path, hidden_state_backbone
 from halo.models.introspection.unwrapping import base_transformers_model
@@ -33,6 +42,7 @@ from halo.models.moe.family_specs import attention_reads_row_positions
 from halo.models.segment_markers import segment_markers_for
 from halo.runtime.collectives import barrier
 from halo.runtime.consensus import rank_consensus
+from halo.runtime.dtensor import to_local
 from halo.runtime.ranks import is_global_main_process
 from halo.trainers.full_logits_memory import LogitsWidth, verify_full_logits_fit
 from halo.trainers.grpo.packed_forward import build_packed_rows
@@ -128,6 +138,8 @@ def dense_row_spans(
 
 
 def _completion_window(parts: Sequence[torch.Tensor], width: int) -> torch.Tensor:
+    if len(parts) == 1 and parts[0].size(0) == width:
+        return parts[0].unsqueeze(0)
     return torch.stack([F.pad(part, (0, 0) * (part.dim() - 1) + (0, width - part.size(0))) for part in parts])
 
 
@@ -408,8 +420,17 @@ class LogprobScoringMixin(HiddenStateForwardMixin):
             emit_varlen_on_restart=is_flash_attn_implementation(effective_attn_implementation(config)),
             emit_varlen_one_document=supports_one_document_varlen_set(config),
         )
+        scored_tokens = sum(widths)
+        self._apply_token_budget_checkpointing(unwrapped_model, rows.input_ids.size(1), scored_tokens)
         hidden = self._packed_hidden_state(unwrapped_model, rows)
         completion_ids = self._scored_targets(input_ids[:, -logits_to_keep:], slice(None))
+        if len(widths) == 1:
+            targets = completion_ids[0, : widths[0]]
+            logps, entropies = head.logprobs(head.head_inputs(hidden), targets, self.temperature, compute_entropy)
+            return (
+                _completion_window((logps,), logits_to_keep),
+                _completion_window((entropies,), logits_to_keep) if compute_entropy else None,
+            )
         targets = torch.cat([row_ids[:width] for row_ids, width in zip(completion_ids, widths, strict=True)])
         logps, entropies = head.logprobs(head.head_inputs(hidden), targets, self.temperature, compute_entropy)
         return (
@@ -428,7 +449,112 @@ class LogprobScoringMixin(HiddenStateForwardMixin):
             use_cache=False,
             **rows.kwargs,
         ).last_hidden_state
-        return hidden[0, rows.hidden_index]
+        return hidden[0, rows.hidden_slice] if rows.hidden_slice is not None else hidden[0, rows.hidden_index]
+
+    def _apply_token_budget_checkpointing(self, unwrapped_model, total_tokens: int, scored_tokens: int) -> None:
+        """Relax decoder gradient checkpointing on single-rank train forwards when the batch's activation footprint
+        comfortably fits inside the device's steady-state memory budget."""
+        if not self.model.training:
+            return
+        eligible = getattr(self, "_token_budget_gc_eligible", None)
+        if eligible is False:
+            return
+        device = self.accelerator.device
+        if eligible is None:
+            self._token_budget_gc_eligible = False
+            if not (device.type == "cuda" and torch.cuda.is_available()):
+                return
+            args = self.args
+            if not bool(getattr(args, "gradient_checkpointing", False)):
+                return
+            gc_kwargs = getattr(args, "gradient_checkpointing_kwargs", None) or {}
+            if "every_n_layers" in gc_kwargs or bool(gc_kwargs.get("offload", False)):
+                return
+            if bool(getattr(args, "torch_compile", False)) or bool(getattr(args, "auto_find_batch_size", False)):
+                return
+            if getattr(self, "SYNCS_TO_EXTERNAL_GENERATOR", False):
+                return
+            p_cfg = getattr(self, "parallelism_config", None)
+            if p_cfg is not None and p_cfg.is_pp_mode:
+                return
+            # FSDP2 ranks must run identical checkpointing policies or pre-backward all-gathers deadlock.
+            if getattr(self, "_fsdp_wrapped", False) or getattr(self, "_accelerate_manages_fsdp", False):
+                return
+            if p_cfg is not None and p_cfg.stage_world_size > 1:
+                return
+            callbacks = getattr(getattr(self, "callback_handler", None), "callbacks", ())
+            if any(isinstance(cb, GradientCheckpointingPlanCallback) for cb in callbacks):
+                return
+            layers = plan_layers(unwrapped_model)
+            if not layers or is_looped(unwrapped_model.config):
+                return
+
+            text_cfg = unwrapped_model.config.get_text_config()
+            total_device_bytes = torch.cuda.get_device_properties(device).total_memory
+            free_bytes, info_total = torch.cuda.mem_get_info(device)
+            non_torch_bytes = max(
+                NON_TORCH_FLOOR_BYTES, (info_total - free_bytes) - torch.cuda.memory_reserved(device)
+            )
+            optim_elems = 2 if bool(getattr(self, "_bf16_optimizer", False)) else 4
+            param_bytes = 0
+            trainable_bytes = 0
+            for p in unwrapped_model.parameters():
+                p_local = to_local(p)
+                nbytes = p_local.numel() * p_local.element_size()
+                param_bytes += nbytes
+                if p.requires_grad:
+                    trainable_bytes += nbytes
+            for buf in unwrapped_model.buffers():
+                b_local = to_local(buf)
+                param_bytes += b_local.numel() * b_local.element_size()
+            estimated_torch_static = param_bytes + trainable_bytes * (1 + optim_elems)
+            dtype_bytes = next(
+                (to_local(p).element_size() for p in unwrapped_model.parameters() if p.is_floating_point()), 2
+            )
+            out_emb = unwrapped_model.get_output_embeddings()
+            vocab_size = (
+                int(out_emb.weight.shape[0]) if out_emb is not None else int(getattr(text_cfg, "vocab_size", 0) or 0)
+            )
+            ep_group_size = p_cfg.ep_group_size if p_cfg is not None else 1
+            self._token_budget_gc_state = (
+                layers,
+                text_cfg,
+                total_device_bytes,
+                estimated_torch_static,
+                non_torch_bytes,
+                dtype_bytes,
+                vocab_size,
+                ep_group_size,
+            )
+            self._active_gc_policy: int | None = None
+            self._token_budget_gc_eligible = True
+
+        (
+            layers,
+            text_cfg,
+            total_device_bytes,
+            estimated_torch_static,
+            non_torch_bytes,
+            dtype_bytes,
+            vocab_size,
+            ep_group_size,
+        ) = self._token_budget_gc_state
+        static_bytes = max(torch.cuda.memory_allocated(device), estimated_torch_static) + non_torch_bytes
+        head_workspace_bytes = min(scored_tokens * vocab_size * dtype_bytes, 2 * 1024**3)
+        policy = select_token_budget_checkpointing_policy(
+            text_cfg,
+            num_layers=len(layers),
+            total_tokens=total_tokens,
+            total_device_bytes=total_device_bytes,
+            static_bytes=static_bytes,
+            head_workspace_bytes=head_workspace_bytes,
+            dtype_bytes=dtype_bytes,
+            ep_group_size=ep_group_size,
+        )
+        first_checkpointed = policy != CHECKPOINTING_OFF
+        if policy != self._active_gc_policy or layers[0].gradient_checkpointing != first_checkpointed:
+            apply_checkpointing_policy(unwrapped_model, policy)
+            self._active_gc_policy = policy
 
     def _row_spans_for(self, attention_mask, logits_to_keep) -> tuple[list[tuple[int, int]], list[int]]:
         """:func:`dense_row_spans` of the whole batch, the spans a caller gave (:meth:`_scoring_with_row_spans`), or the

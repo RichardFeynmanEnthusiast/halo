@@ -17,7 +17,9 @@ CHECKPOINTING_OFF = 0
 # Device share a prediction may fill. Dropless EP routing moves the hot rank's receive count from step to
 # step, so an EP group plans with more headroom than its measured step showed.
 DENSE_BUDGET_FRACTION = 0.85
+TOKEN_BUDGET_DENSE_FRACTION = 0.82
 EP_BUDGET_FRACTION = 0.75
+NON_TORCH_FLOOR_BYTES = 2 * 1024**3
 PLAN_OFF_REMEDY = (
     "Set gradient_checkpointing_plan: off (with gradient_checkpointing_kwargs.every_n_layers for a fixed policy)"
 )
@@ -207,3 +209,47 @@ def apply_checkpointing_policy(model: torch.nn.Module, every_n_layers: int) -> i
     for index, layer in enumerate(layers):
         layer.gradient_checkpointing = every_n_layers != CHECKPOINTING_OFF and index % every_n_layers == 0
     return sum(layer.gradient_checkpointing for layer in layers)
+
+
+def estimate_layer_activation_bytes_per_token(text_config, dtype_bytes: int = 2) -> int:
+    """Conservative upper bound on saved activation bytes per uncheckpointed decoder layer per token."""
+    hidden_size = int(getattr(text_config, "hidden_size", 0) or 0)
+    num_heads = int(getattr(text_config, "num_attention_heads", 0) or 0)
+    num_kv_heads = int(getattr(text_config, "num_key_value_heads", None) or num_heads)
+    head_dim = int(getattr(text_config, "head_dim", None) or (hidden_size // num_heads if num_heads else 0))
+    q_width = num_heads * head_dim
+    kv_width = num_kv_heads * head_dim
+    intermediate_size = max(
+        int(getattr(text_config, "intermediate_size", 0) or 0),
+        int(getattr(text_config, "moe_intermediate_size", 0) or 0)
+        * int(getattr(text_config, "num_experts_per_tok", 1) or 1),
+    )
+    return dtype_bytes * (6 * hidden_size + 3 * q_width + 3 * kv_width + 3 * intermediate_size) + 256
+
+
+def select_token_budget_checkpointing_policy(
+    text_config,
+    *,
+    num_layers: int,
+    total_tokens: int,
+    total_device_bytes: int,
+    static_bytes: int,
+    head_workspace_bytes: int = 0,
+    dtype_bytes: int = 2,
+    ep_group_size: int = 1,
+) -> int:
+    """Lightest ``every_n_layers`` in :func:`candidate_policies` whose conservative activation footprint fits inside
+    the device budget after ``static_bytes`` and ``head_workspace_bytes``."""
+    if num_layers <= 0 or total_tokens <= 0:
+        return 1
+    fraction = EP_BUDGET_FRACTION if ep_group_size > 1 else TOKEN_BUDGET_DENSE_FRACTION
+    budget_bytes = int(total_device_bytes * fraction) - static_bytes - head_workspace_bytes
+    if budget_bytes <= 0:
+        return 1
+    per_layer_bytes = total_tokens * estimate_layer_activation_bytes_per_token(text_config, dtype_bytes=dtype_bytes)
+    for k in candidate_policies(num_layers):
+        uncheckpointed = num_layers - checkpointed_layer_count(num_layers, k)
+        needed = uncheckpointed * per_layer_bytes + (per_layer_bytes if k != CHECKPOINTING_OFF else 0)
+        if needed <= budget_bytes:
+            return k
+    return 1

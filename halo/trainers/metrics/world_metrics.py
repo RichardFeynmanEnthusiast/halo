@@ -124,6 +124,8 @@ class _RankFold:
 
     def __init__(self, records: Records) -> None:
         self._folded: dict[tuple[str, int], Count] = {}
+        self._device_addresses: tuple[tuple[str, int], ...] = ()
+        self._device_folded: torch.Tensor | None = None
         on_device: list[tuple[tuple[str, int], Callable, list[Count]]] = []
         for key, (kind, rows) in records.items():
             for column, fold in enumerate(_KINDS[kind][0] or ()):
@@ -136,6 +138,27 @@ class _RankFold:
         self.device = _home_device(value for _, _, values in on_device for value in values)
         if on_device:
             self._fold_on_device(on_device)
+
+    def local_states(self, schema: Schema) -> dict[str, tuple[str, State]]:
+        """Single-rank non-pooled decode in one D2H read of the folded device vector."""
+        if not schema:
+            return {}
+        resolved = dict(self._folded)
+        if self._device_folded is not None:
+            for address, number in zip(self._device_addresses, self._device_folded.tolist(), strict=True):
+                resolved[address] = number
+        return {
+            key: (
+                kind,
+                tuple(
+                    _MAX_SIGNS[fold] * float(resolved[(key, col)])
+                    if fold in _MAX_SIGNS
+                    else float(resolved[(key, col)])
+                    for col, fold in enumerate(_KINDS[kind][0] or ())
+                ),
+            )
+            for key, kind in schema
+        }
 
     def columns(self, layout: Schema) -> tuple[list[Count], list[Count]]:
         """``layout``'s summed and max-folded columns: this rank's value, or what a rank without the key adds (0,
@@ -166,11 +189,18 @@ class _RankFold:
         ]
         grid = _column(cells, self.device).view(depth, len(ordered))
         grid[:, first_min:].neg_()
-        parts = [_compensated_sum(grid[:, :summed])] if summed else []
-        if summed < len(ordered):
-            parts.append(_first_max(grid[:, summed:]))
-        folded = torch.cat(parts)
-        for index, (address, _, _) in enumerate(ordered):
+        if depth == 1:
+            if summed:
+                grid[0, :summed].add_(0.0)
+            folded = grid[0]
+        else:
+            parts = [_compensated_sum(grid[:, :summed])] if summed else []
+            if summed < len(ordered):
+                parts.append(_first_max(grid[:, summed:]))
+            folded = torch.cat(parts)
+        self._device_addresses = tuple(address for address, _, _ in ordered)
+        self._device_folded = folded
+        for index, address in enumerate(self._device_addresses):
             self._folded[address] = folded[index]
 
 
@@ -297,6 +327,8 @@ def _world_states(
     everything, so no width or host work grows with the world. A key outside it, a mismatch or a percentile takes one
     object gather."""
     rank_fold, schema = _RankFold(records), _schema(records)
+    if not is_multi_rank_run() and not any(_pooled(kind) for _, kind in schema):
+        return rank_fold.local_states(schema), tuple(sorted({**dict(layout), **dict(schema)}.items()))
     if is_multi_rank_run() and not any(_pooled(kind) for _, kind in layout):
         world = _reduce_over_layout(rank_fold, schema, layout, group, key_mismatch_error)
         if world is not None:
@@ -365,6 +397,20 @@ class WorldMetrics:
         inside = torch.where(mask, values, 0.0)
         low, high = torch.where(mask, values, math.inf).min(), torch.where(mask, values, -math.inf).max()
         self._record(key, "moments", inside.sum(), (inside * inside).sum(), mask.sum(), low, high)
+
+    def moments_batch(self, keys: Sequence[str], values: torch.Tensor, masks: torch.Tensor) -> None:
+        """Record ``moments`` for ``keys`` from ``[M, B]`` ``values`` and ``masks`` in one batched reduction sweep."""
+        if not keys:
+            return
+        masks, values = masks.bool(), values.detach().double()
+        inside = torch.where(masks, values, 0.0)
+        sums = inside.sum(dim=1)
+        squares = (inside * inside).sum(dim=1)
+        counts = masks.sum(dim=1, dtype=torch.float64)
+        lows = torch.where(masks, values, math.inf).amin(dim=1)
+        highs = torch.where(masks, values, -math.inf).amax(dim=1)
+        for index, key in enumerate(keys):
+            self._record(key, "moments", sums[index], squares[index], counts[index], lows[index], highs[index])
 
     def percentile(self, key: str, value: Count, q: float) -> None:
         """One value of the population whose ``q``-th percentile (``q`` in [0, 100]) the key reports."""

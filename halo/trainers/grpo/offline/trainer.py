@@ -516,19 +516,28 @@ class OfflineGRPOTrainer(
         samples."""
         # Count and every diagnostic travel in one CP sum, since each shard owns tokens of the same logical rows.
         keys = tuple(sample_values)
-        totals = torch.stack(
-            [mask.sum(dim=1, dtype=torch.float32)]
-            + [(sample_values[key].detach() * mask).sum(dim=1, dtype=torch.float32) for key in keys]
-        )
+        mask_f32 = mask.to(torch.float32)
+        stacked = torch.stack([sample_values[key].detach().to(torch.float32) for key in keys])
+        totals = torch.cat([mask_f32.sum(dim=1, keepdim=True).t(), (stacked * mask_f32).sum(dim=2)])
         totals = cp_sum_rows(totals, self.cp_config if self.parallelism_config.is_cp_mode else None)
-        counts = totals[0].clamp(min=1)
+        means = (totals[1:] / totals[0].clamp(min=1)).to(torch.float64)
         metrics = self._sign_metrics["train" if self.model.training else "eval"]
         positive = advantages.detach() >= 0
-        real = torch.ones_like(positive) if rows is None else rows
-        signs = {"positive": real & positive, "negative": real & ~positive}
-        for index, key in enumerate(keys, start=1):
+        signs = (
+            {"positive": positive, "negative": ~positive}
+            if rows is None
+            else {"positive": rows & positive, "negative": rows & ~positive}
+        )
+        metric_keys: list[str] = []
+        value_rows: list[torch.Tensor] = []
+        mask_rows: list[torch.Tensor] = []
+        for index, key in enumerate(keys):
+            row_mean = means[index]
             for sign in self._SIGN_METRIC_KEYS[key]:
-                metrics.moments(f"{sign}/{key}", totals[index] / counts, signs[sign])
+                metric_keys.append(f"{sign}/{key}")
+                value_rows.append(row_mean)
+                mask_rows.append(signs[sign])
+        metrics.moments_batch(metric_keys, torch.stack(value_rows), torch.stack(mask_rows))
 
     def _score_reference_batch(self, batch) -> list[torch.Tensor]:
         if self.parallelism_config.is_cp_mode:

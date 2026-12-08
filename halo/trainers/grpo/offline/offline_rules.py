@@ -14,6 +14,7 @@ from halo.models.attention.selection import (
 )
 from halo.models.introspection.context_window import is_bounded_length
 from halo.models.moe.family_specs import attention_reads_row_positions
+from halo.models.segment_markers import packing_isolation_is_measured
 from halo.runtime.consensus import reject_across_ranks
 from halo.trainers.construction.training_args_overrides import uses_evaluation
 from halo.trainers.grpo.offline.reference import ReferenceMode
@@ -153,33 +154,41 @@ def reject_unsupported_reference_input(
 
 
 def can_pack_offline_rows(model, parallelism_config, args) -> bool:
-    """Whether train-mode offline GRPO forwards can flatten padded rows into one varlen backbone pass per micro-batch."""
+    """Whether train-mode offline GRPO forwards can flatten or trim padded rows into one hidden-state backbone pass per
+    micro-batch."""
     if parallelism_config is not None and (parallelism_config.is_cp_mode or parallelism_config.is_pp_mode):
         return False
     config = getattr(model, "config", None)
     if config is None or attention_reads_row_positions(config):
         return False
+    single_row = getattr(args, "per_device_train_batch_size", 2) == 1
     attn_impl = effective_attn_implementation(config)
-    if not is_document_isolating_attn_implementation(attn_impl):
-        return False
-    if has_live_attention_sinks(model) and attn_impl != "flash_attention_4":
-        return False
+    if single_row:
+        if not packing_isolation_is_measured(config):
+            return False
+    else:
+        if not is_document_isolating_attn_implementation(attn_impl):
+            return False
+        if has_live_attention_sinks(model) and attn_impl != "flash_attention_4":
+            return False
     try:
         reject_backbone_without_image_inputs(model)
-        reject_multi_document_rows(
-            config,
-            "packing",
-            attn_impl=attn_impl,
-            allow_cross_document_linear_attention=False,
-            keeps_packed_rows=False,
-            varlen_rows=True,
-        )
+        if not single_row:
+            reject_multi_document_rows(
+                config,
+                "packing",
+                attn_impl=attn_impl,
+                allow_cross_document_linear_attention=False,
+                keeps_packed_rows=False,
+                varlen_rows=True,
+            )
     except ValueError:
         return False
     ceiling = resolve_dispatch_ceiling(parallelism_config) if parallelism_config is not None else None
-    if ceiling is not None:
-        if not (is_bounded_length(args.max_prompt_length) and is_bounded_length(args.max_completion_length)):
-            return False
-        if args.per_device_train_batch_size * (args.max_prompt_length + args.max_completion_length) > ceiling:
-            return False
-    return True
+    if ceiling is None:
+        return True
+    return (
+        is_bounded_length(args.max_prompt_length)
+        and is_bounded_length(args.max_completion_length)
+        and args.per_device_train_batch_size * (args.max_prompt_length + args.max_completion_length) <= ceiling
+    )

@@ -6,6 +6,8 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 
 import torch
+import triton
+import triton.language as tl
 
 from halo.kernels.fp32_matmul import gemm_dtype, mm_fp32
 
@@ -13,6 +15,9 @@ from halo.kernels.fp32_matmul import gemm_dtype, mm_fp32
 # leave the sweep launch-bound on large-vocabulary models.
 SEQ_TILE = 4096
 VOCAB_TILE = 16384
+_FUSED_HEAD_BLOCK_V = 4096
+_FUSED_HEAD_NUM_WARPS = 16
+_FUSED_HEAD_MAX_LOGIT_BYTES = 2 * 1024**3
 
 # A CPU compile costs seconds per graph on a path only tests take, so there the same functions run eagerly.
 _COMPILED_DEVICE_TYPES = frozenset({"cuda"})
@@ -392,6 +397,188 @@ class _HeadLogprobFunction(torch.autograd.Function):
         )
 
 
+@triton.jit
+def _online_logprob_fwd_kernel(
+    logits_ptr,
+    targets_ptr,
+    logprobs_ptr,
+    log_z_ptr,
+    vocab_size,
+    inv_t,
+    logit_scale,
+    softcap,
+    HAS_SCALE: tl.constexpr,
+    HAS_SOFTCAP: tl.constexpr,
+    BLOCK_V: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    row_base = logits_ptr + row * vocab_size
+    m_max = -float("inf")
+    sum_exp = 0.0
+    for start in range(0, vocab_size, BLOCK_V):
+        cols = start + tl.arange(0, BLOCK_V)
+        mask = cols < vocab_size
+        z = tl.load(row_base + cols, mask=mask, other=-float("inf")).to(tl.float32)
+        if HAS_SCALE:
+            z = z * logit_scale
+        if HAS_SOFTCAP:
+            z = (2.0 * tl.sigmoid(2.0 * (z / softcap)) - 1.0) * softcap
+        z = tl.where(mask, z * inv_t, -float("inf"))
+        block_max = tl.max(z, axis=0)
+        new_max = tl.maximum(m_max, block_max)
+        sum_exp = sum_exp * tl.exp(m_max - new_max) + tl.sum(tl.exp(z - new_max), axis=0)
+        m_max = new_max
+    log_z = m_max + tl.log(sum_exp)
+    t_id = tl.load(targets_ptr + row).to(tl.int64)
+    valid = (t_id >= 0) & (t_id < vocab_size)
+    t_raw = tl.load(row_base + tl.where(valid, t_id, 0), mask=valid, other=0.0).to(tl.float32)
+    if HAS_SCALE:
+        t_raw = t_raw * logit_scale
+    if HAS_SOFTCAP:
+        t_raw = (2.0 * tl.sigmoid(2.0 * (t_raw / softcap)) - 1.0) * softcap
+    t_z = tl.where(valid, t_raw * inv_t, 0.0)
+    tl.store(logprobs_ptr + row, t_z - log_z)
+    tl.store(log_z_ptr + row, log_z)
+
+
+@triton.jit
+def _inplace_logprob_bwd_kernel(
+    logits_ptr,
+    targets_ptr,
+    log_z_ptr,
+    grad_logprobs_ptr,
+    vocab_size,
+    inv_t,
+    logit_scale,
+    softcap,
+    HAS_SCALE: tl.constexpr,
+    HAS_SOFTCAP: tl.constexpr,
+    BLOCK_V: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    row_base = logits_ptr + row * vocab_size
+    g = tl.load(grad_logprobs_ptr + row).to(tl.float32)
+    if g == 0.0:
+        zeros = tl.zeros((BLOCK_V,), dtype=logits_ptr.dtype.element_ty)
+        for start in range(0, vocab_size, BLOCK_V):
+            cols = start + tl.arange(0, BLOCK_V)
+            tl.store(row_base + cols, zeros, mask=cols < vocab_size)
+        return
+    lse = tl.load(log_z_ptr + row).to(tl.float32)
+    t_id = tl.load(targets_ptr + row).to(tl.int64)
+    for start in range(0, vocab_size, BLOCK_V):
+        cols = start + tl.arange(0, BLOCK_V)
+        mask = cols < vocab_size
+        z = tl.load(row_base + cols, mask=mask, other=0.0).to(tl.float32)
+        if HAS_SCALE:
+            z = z * logit_scale
+        if HAS_SOFTCAP:
+            tanh_val = 2.0 * tl.sigmoid(2.0 * (z / softcap)) - 1.0
+            z = tanh_val * softcap
+        p = tl.exp(z * inv_t - lse)
+        dz = (tl.where(cols == t_id, g, 0.0) - g * p) * inv_t
+        if HAS_SOFTCAP:
+            dz = dz * (1.0 - tanh_val * tanh_val)
+        if HAS_SCALE:
+            dz = dz * logit_scale
+        tl.store(row_base + cols, dz.to(logits_ptr.dtype.element_ty), mask=mask)
+
+
+class _FusedHeadLogprobFunction(torch.autograd.Function):
+    """3-GEMM + 2-kernel Triton online-log-softmax head for half-precision CUDA completion tokens."""
+
+    @staticmethod
+    def forward(ctx, hidden, weight, targets, temperature, logit_scale, softcap):
+        with _autocast_off(hidden.device):
+            hidden_2d = hidden.contiguous()
+            weight_2d = weight.contiguous()
+            targets_1d = targets.contiguous()
+            n_rows = hidden_2d.shape[0]
+            vocab_size = weight_2d.shape[0]
+            logprobs = torch.empty((n_rows,), device=hidden_2d.device, dtype=torch.float32)
+            log_z = torch.empty((n_rows,), device=hidden_2d.device, dtype=torch.float32)
+            entropy = torch.zeros((n_rows,), device=hidden_2d.device, dtype=torch.float32)
+            if n_rows == 0:
+                logits = hidden_2d.new_empty((0, vocab_size))
+            else:
+                logits = torch.mm(hidden_2d, weight_2d.t())
+                _online_logprob_fwd_kernel[(n_rows,)](
+                    logits,
+                    targets_1d,
+                    logprobs,
+                    log_z,
+                    vocab_size,
+                    1.0 / temperature,
+                    1.0 if logit_scale is None else float(logit_scale),
+                    1.0 if softcap is None else float(softcap),
+                    HAS_SCALE=logit_scale is not None,
+                    HAS_SOFTCAP=softcap is not None,
+                    BLOCK_V=_FUSED_HEAD_BLOCK_V,
+                    num_warps=_FUSED_HEAD_NUM_WARPS,
+                )
+        ctx.save_for_backward(hidden_2d, weight_2d, logits, targets_1d, log_z)
+        ctx.temperature = temperature
+        ctx.logit_scale = logit_scale
+        ctx.softcap = softcap
+        ctx.mark_non_differentiable(entropy)
+        return logprobs, entropy
+
+    @staticmethod
+    def backward(ctx, grad_logprobs, _grad_entropy):
+        hidden_2d, weight_2d, logits, targets_1d, log_z = ctx.saved_tensors
+        needs_hidden, needs_weight = ctx.needs_input_grad[:2]
+        n_rows, vocab_size = logits.shape
+        if n_rows == 0:
+            return (
+                torch.zeros_like(hidden_2d) if needs_hidden else None,
+                torch.zeros_like(weight_2d) if needs_weight else None,
+                None,
+                None,
+                None,
+                None,
+            )
+        if not needs_hidden and not needs_weight:
+            return None, None, None, None, None, None
+        with _autocast_off(hidden_2d.device):
+            _inplace_logprob_bwd_kernel[(n_rows,)](
+                logits,
+                targets_1d,
+                log_z,
+                grad_logprobs.contiguous(),
+                vocab_size,
+                1.0 / ctx.temperature,
+                1.0 if ctx.logit_scale is None else float(ctx.logit_scale),
+                1.0 if ctx.softcap is None else float(ctx.softcap),
+                HAS_SCALE=ctx.logit_scale is not None,
+                HAS_SOFTCAP=ctx.softcap is not None,
+                BLOCK_V=_FUSED_HEAD_BLOCK_V,
+                num_warps=_FUSED_HEAD_NUM_WARPS,
+            )
+            grad_hidden = torch.mm(logits, weight_2d) if needs_hidden else None
+            grad_weight = torch.mm(logits.t(), hidden_2d) if needs_weight else None
+        return grad_hidden, grad_weight, None, None, None, None
+
+
+def _can_use_fused_head_logprobs(
+    flat_hidden: torch.Tensor,
+    weight: torch.Tensor,
+    flat_targets: torch.Tensor,
+    bias: torch.Tensor | None,
+    *,
+    compute_entropy: bool,
+    low_rank: Sequence[LowRankDelta],
+) -> bool:
+    if not (flat_hidden.is_cuda and torch.cuda.is_available()):
+        return False
+    if flat_hidden.dtype not in (torch.bfloat16, torch.float16) or weight.dtype != flat_hidden.dtype:
+        return False
+    if bias is not None or low_rank or compute_entropy or flat_targets.dim() != 1:
+        return False
+    if weight.shape[0] <= 0:
+        return False
+    return flat_hidden.shape[0] * weight.shape[0] * flat_hidden.element_size() <= _FUSED_HEAD_MAX_LOGIT_BYTES
+
+
 def _validate_low_rank(hidden: torch.Tensor, weight: torch.Tensor, low_rank: Sequence[LowRankDelta]) -> None:
     """Raises on a delta whose shapes do not match the head: the sweep slices ``inputs`` by row and ``up`` by vocab
     tile, so extra rows would otherwise be dropped without a word."""
@@ -434,13 +621,21 @@ def chunked_head_logprobs(
     _validate_low_rank(hidden, weight, low_rank)
     multi = targets.dim() > 1 and targets.shape[:-1] == hidden.shape[:-1]
     flat_targets = targets.reshape(-1, targets.shape[-1]) if multi else targets.reshape(-1)
+    flat_hidden = hidden.reshape(-1, hidden.shape[-1])
+    if _can_use_fused_head_logprobs(
+        flat_hidden, weight, flat_targets, bias, compute_entropy=compute_entropy, low_rank=low_rank
+    ):
+        logps, _ = _FusedHeadLogprobFunction.apply(
+            flat_hidden, weight, flat_targets, temperature, logit_scale, softcap
+        )
+        return logps.reshape(targets.shape), None
     low_rank_tensors = [
         tensor
         for delta in low_rank
         for tensor in (delta.inputs.reshape(-1, delta.inputs.shape[-1]), delta.down, delta.up)
     ]
     logps, entropy = _HeadLogprobFunction.apply(
-        hidden.reshape(-1, hidden.shape[-1]),
+        flat_hidden,
         weight,
         flat_targets,
         bias,
