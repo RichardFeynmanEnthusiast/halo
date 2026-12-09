@@ -14,7 +14,7 @@ gradient_checkpointing_kwargs:
 remove_unused_columns: false
 
 # --- Protocol: the same in every reference config (agent-docs/optimization/reference-benchmarks.md) ---
-dataset: /scratch/ref/data/qwen3-4b-offline-grpo-1gpu/s6144/canonical.jsonl
+dataset: /mnt/ref_scratch/reference/data/qwen3-4b-offline-grpo-1gpu/s6144/canonical.jsonl
 per_device_train_batch_size: 8
 per_device_eval_batch_size: 1
 gradient_accumulation_steps: 1
@@ -30,7 +30,7 @@ seed: 42
 data_seed: 42
 save_strategy: "no"
 eval_strategy: "no"
-output_dir: /scratch/ref/results/qwen3-4b-offline-grpo-1gpu/6144x8/base-3/output
+output_dir: /mnt/ref_scratch/reference/modal_runs/qwen3-4b-offline-grpo-1gpu/20261209T001147Z_r3/6144x8/base-3/output
 logging_steps: 1
 logging_first_step: true
 report_to: none
