@@ -8,7 +8,7 @@
 - Reference row: inkling2-mini-sft-lora-1gpu
 - Best-use track: modal
 - Team lead: @RichardFeynmanEnthusiast
-- Public fork branch for final code: opt/inkling-sft-step-time
+- Public fork and branch for final code: RichardFeynmanEnthusiast/halo, branch opt/inkling-sft-step-time
 
 ## What changed
 
