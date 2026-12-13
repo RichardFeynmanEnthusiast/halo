@@ -8,7 +8,7 @@
 - Reference row: qwen3-4b-offline-grpo-1gpu
 - Best-use tracks: modal
 - Team lead: @RichardFeynmanEnthusiast
-- Branch of the public fork that holds the final code: opt/hf-offline-grpo
+- Public fork and branch for final code: RichardFeynmanEnthusiast/halo, branch opt/hf-offline-grpo
 
 ## What changed and why
 
@@ -24,7 +24,7 @@ Round 2 changed five paths.
 
 ## Result
 
-Offline GRPO ran 1.8163× as fast on `Qwen/Qwen3-4B-Instruct-2507` over both points of the reference row on one RTX 6000 PRO. The run used seed 42, 100 steps, three interleaved repeats per side and one discarded warm-up per side per point. It compared `db5cca3f2f529557a50dc9c76d116469dfbbdb32` with the recorded head `e69a5dd8b2c3`.
+Geometric-mean throughput rose from 7.28 to 13.2 samples/s/GPU (1.8163×, +81.63%) on `Qwen/Qwen3-4B-Instruct-2507` over both points of the reference row on one RTX 6000 PRO. The run used seed 42, 100 steps, three interleaved repeats per side and one discarded warm-up per side per point. It compared `db5cca3f2f529557a50dc9c76d116469dfbbdb32` with the recorded head `e69a5dd8b2c3`.
 
 | Sequence and batch | Base samples/s/GPU | Head samples/s/GPU | Base peak GiB | Head peak GiB |
 | --- | ---: | ---: | ---: | ---: |

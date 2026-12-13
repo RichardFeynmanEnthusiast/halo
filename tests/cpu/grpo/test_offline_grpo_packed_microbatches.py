@@ -370,9 +370,7 @@ def test_fused_head_gates_and_interpreted_kernel_parity_with_ignored_targets(mon
     assert _can_use_fused_head_logprobs(fake_h, w_cpu, t_1d, None, compute_entropy=False, low_rank=())
     assert not _can_use_fused_head_logprobs(fake_h, w_cpu, t_1d, torch.zeros(32), compute_entropy=False, low_rank=())
     assert not _can_use_fused_head_logprobs(fake_h, w_cpu, t_1d, None, compute_entropy=True, low_rank=())
-    assert not _can_use_fused_head_logprobs(
-        fake_h, w_cpu, t_1d.unsqueeze(1), None, compute_entropy=False, low_rank=()
-    )
+    assert not _can_use_fused_head_logprobs(fake_h, w_cpu, t_1d.unsqueeze(1), None, compute_entropy=False, low_rank=())
     delta = LowRankDelta(fake_h, torch.zeros(2, 8), torch.zeros(32, 2), 1.0)
     assert not _can_use_fused_head_logprobs(fake_h, w_cpu, t_1d, None, compute_entropy=False, low_rank=(delta,))
     monkeypatch.setattr(head_logprobs, "_FUSED_HEAD_MAX_LOGIT_BYTES", 64)
