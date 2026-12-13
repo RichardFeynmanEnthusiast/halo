@@ -1,10 +1,10 @@
 # Mistral Small 4 tokenization
 
-Track `opt-mistral` · Reference row `mistral-small-4-tokenization-cpu16`
+Track `opt-mistral` · Category `tokenization` · Reference row `mistral-small-4-tokenization-cpu16` · Best-use track `modal`
 
 Team lead: @RichardFeynmanEnthusiast
 
-Public fork submission branch: `opt/mistral-tokenization`
+Public fork submission branch: `RichardFeynmanEnthusiast/halo`, branch `opt/mistral-tokenization`
 
 ## Result
 
@@ -47,9 +47,7 @@ Run the reference measurement from a clean checkout inside the public Halo 1.3.0
 python scripts/benchmarks/reference/compare.py measure mistral-small-4-tokenization-cpu16
 ```
 
-You can run the full interleaved comparison against `base_commit` with `compare.py run` on the same row. The row pins
-`mistralai/Mistral-Small-4-119B-2603` at `a11f36bebf709121056b1dbcc943d1c6afbe494d` and `HuggingFaceFW/fineweb-edu`
-(`sample-10BT`) at `87f09149ef4734204d70ed1d046ddc9ca3f2b8f9`.
+You can run the full interleaved comparison against `base_commit` with `compare.py run` on the same row. One cold `compare.py measure` run finishes in under 3 minutes from an empty scratch root and Hugging Face cache (28.7 s median head launch, 55.9 s median base launch and 470.2 s across all 8 launches in `result.json`), and `run.hardware` is left empty because this CPU-only row ran on a Modal 16-CPU worker with no GPU attached. The row pins `mistralai/Mistral-Small-4-119B-2603` at `a11f36bebf709121056b1dbcc943d1c6afbe494d` and `HuggingFaceFW/fineweb-edu` (`sample-10BT`) at `87f09149ef4734204d70ed1d046ddc9ca3f2b8f9`.
 
 ## Scope, reuse and platforms
 
