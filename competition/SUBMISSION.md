@@ -6,9 +6,9 @@
 - Model: unsloth/gpt-oss-20b-BF16
 - Category: weight-sync
 - Reference row: gpt-oss-20b-weight-sync-ep2
-- Best-use track: Modal
+- Best-use track: modal
 - Team lead: @RichardFeynmanEnthusiast
-- Public fork branch for final code: opt/gpt-oss-weight-sync
+- Public fork and branch for final code: RichardFeynmanEnthusiast/halo, branch opt/gpt-oss-weight-sync
 
 ## What changed
 
