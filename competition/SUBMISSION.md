@@ -1,8 +1,8 @@
 # Muse Glimmer text SFT on one H200
 
-- Track `opt-meta` · category `sft-step-time` · row `muse-glimmer-30b-sft-lora-1gpu`
+- Track `opt-meta` · category `sft-step-time` · row `muse-glimmer-30b-sft-lora-1gpu` · best-use track `modal`
 - Team lead: @RichardFeynmanEnthusiast
-- Intended public fork branch `opt/meta-glimmer-sft`
+- Public fork and branch for final code: `RichardFeynmanEnthusiast/halo`, branch `opt/meta-glimmer-sft`
 - Base `db5cca3f2f529557a50dc9c76d116469dfbbdb32` · measured head `3094f0cf6b2af08db35e53589d02f6fa4b1f74a7`
 - Model `meta-models/Muse-Glimmer-30B` at `1297fd7dfeac4598948a5d15886968435c81c2b7`
 - Data `HuggingFaceH4/ultrachat_200k`, `train_sft`, at `8049631c405ae6576f93f445c6b8166f76f5505a`
@@ -21,7 +21,7 @@ Geometric-mean throughput across the 9 comparable points rose from 2,329.2 to 3,
 
 ## Reproduce
 
-Run from a clean checkout inside the Halo Hopper image on 1 H200. The command runs unmodified on `base_commit` and on this branch.
+Run from a clean checkout inside the Halo Hopper image on 1 H200. The command runs unmodified on `base_commit` and on this branch. One `1024x1` launch runs in about 52.3 s on head and 60.9 s on base, finishing in under 2 minutes with an empty `--root` data build (12,291.1 s wall time and 11,929.8 s launch time across all 87 launches of the official sweep).
 
 ```bash
 python scripts/benchmarks/reference/compare.py measure muse-glimmer-30b-sft-lora-1gpu --point 1024x1 --root /tmp/halo-opt-meta-reference
